@@ -516,16 +516,22 @@ async def make_node_bridge(
     from app.services import bridge as bridge_service
 
     node = await _get_node(session, node_id)
+    unchecked = ""
     try:
         domain = await bridge_service.pick_russian_domain(node)
     except bridge_service.BridgeError as exc:
-        raise HTTPException(502, str(exc))
+        # Сервер ещё не подключён (агента нет или не отвечает) — мостом его
+        # всё равно можно сделать: конфиг уедет, как только агент появится.
+        # Маскировка пока по умолчанию; подобрать заново — той же кнопкой.
+        domain = bridge_service.RUSSIAN_DOMAINS[0]
+        unchecked = f"; домен не проверен — сервер не ответил ({exc})"
     result = await bridge_service.make_bridge(session, node, domain)
     await log_action(
         session, action="bridge.create", actor=admin.username, target=node.name,
-        target_type="node",
+        target_type="node", level="warning" if unchecked else "info",
         message=f"маскировка {domain}, порт {result['inbound'].port}"
-        + (f"; сняты подключения: {', '.join(result['dropped'])}" if result["dropped"] else ""),
+        + (f"; сняты подключения: {', '.join(result['dropped'])}" if result["dropped"] else "")
+        + unchecked,
     )
     await session.commit()
     trigger_sync()

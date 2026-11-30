@@ -229,7 +229,7 @@ async def create_bridge(
     try:
         domain = await bridge_service.pick_russian_domain(probe)
     except bridge_service.BridgeError as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(409, f"Сервер не отвечает: {exc}")
 
     name = f"{probe.name} — мост"
     taken = set((await session.execute(select(Node.name))).scalars().all())

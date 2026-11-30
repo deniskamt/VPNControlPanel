@@ -532,6 +532,10 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
             </form>
             {% endif %}
             {% if node.bridge %}
+            <form class="inline" method="post" action="/nodes/{{ node.id }}/bridge"
+                  data-confirm="Подобрать мосту {{ node.name }} российский сайт для маскировки заново? Сервер сам проверит варианты.">
+              <button class="small" type="submit">Подобрать маскировку моста</button>
+            </form>
             <form class="inline" method="post" action="/nodes/{{ node.id }}/unbridge"
                   data-confirm="Сделать {{ node.name }} снова обычным сервером? Трафик людей будет выходить в интернет прямо отсюда.">
               <button class="small" type="submit">Перестать быть мостом</button>

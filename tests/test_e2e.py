@@ -1680,3 +1680,22 @@ def _wait_masking_background(client, timeout=20):
         client.get("/login")  # даём циклу TestClient поработать
         _time.sleep(0.05)
     assert not masking_web._RUNNING
+
+
+def test_unconnected_server_can_become_bridge(client, inbound):
+    """Живой случай: «Сделать мостом» у сервера без агента давало 502."""
+    import re
+
+    created = client.post("/nodes/create", data={
+        "name": "RU-new", "address": "51.250.9.9", "agent_host": "127.0.0.1",
+        "agent_port": 9, "agent_token": "new-token", "country": "RU"}, follow_redirects=False)
+    assert created.status_code == 303
+    page = client.get("/nodes").text
+    node_id = int(re.search(r'action="/nodes/(\d+)/bridge"[^>]*\n[^\n]*RU-new', page).group(1))
+    made = client.post(f"/nodes/{node_id}/bridge", follow_redirects=False)
+    assert made.status_code == 303, made.text
+    config = client.get(f"/nodes/{node_id}/config").text
+    assert "VLESS-REALITY-RU-BRIDGE" in config and "UPSTREAM" in config
+    assert "домен не проверен" in client.get("/logs").text
+    assert "Подобрать маскировку моста" in client.get("/nodes").text
+    client.post(f"/nodes/{node_id}/unbridge", follow_redirects=False)
