@@ -9,7 +9,8 @@
 # Переменные:
 #   AGENT_TOKEN  — токен из панели. При обновлении можно не указывать:
 #                  берётся из agent.env
-#   PANEL_URL    (обяз.) — адрес панели, откуда скачивается agent.py
+#   PANEL_URL         — адрес панели, откуда скачивается agent.py
+#   AGENT_SOURCE_FILE — путь к уже скачанному agent.py вместо PANEL_URL
 #   AGENT_PORT   — порт агента, по умолчанию 8443
 #   XRAY_VERSION — версия ядра, по умолчанию последняя
 #   XRAY_FORCE=1 — переустановить Xray, даже если он уже стоит
@@ -18,6 +19,7 @@ set -euo pipefail
 
 AGENT_TOKEN="${AGENT_TOKEN:-}"
 PANEL_URL="${PANEL_URL:-}"
+AGENT_SOURCE_FILE="${AGENT_SOURCE_FILE:-}"
 AGENT_PORT="${AGENT_PORT:-8443}"
 XRAY_VERSION="${XRAY_VERSION:-latest}"
 INSTALL_DIR="/opt/vpn-agent"
@@ -51,8 +53,12 @@ if [[ -z "$AGENT_TOKEN" ]]; then
   echo "  «Серверы» → у нужного сервера кнопка «Установка»." >&2
   exit 1
 fi
-if [[ -z "$PANEL_URL" ]]; then
-  echo "Не задан PANEL_URL (адрес вашей панели)" >&2
+if [[ -z "$PANEL_URL" && -z "$AGENT_SOURCE_FILE" ]]; then
+  echo "Задайте PANEL_URL (адрес панели) или AGENT_SOURCE_FILE (готовый agent.py)" >&2
+  exit 1
+fi
+if [[ -n "$AGENT_SOURCE_FILE" && ( ! -f "$AGENT_SOURCE_FILE" || ! -r "$AGENT_SOURCE_FILE" ) ]]; then
+  echo "Не удалось прочитать файл агента: $AGENT_SOURCE_FILE" >&2
   exit 1
 fi
 if [[ "$EUID" -ne 0 ]]; then
@@ -148,19 +154,28 @@ fi
 echo "==> Ставим агента в $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 NEW_AGENT="$INSTALL_DIR/agent.py.new"
-AGENT_URL="${PANEL_URL%/}/install/agent.py"
-
-echo "    Скачиваем agent.py с панели"
-if ! curl -fsSL --connect-timeout 8 --max-time 25 --retry 2 --retry-max-time 60 \
-    "$AGENT_URL" -o "$NEW_AGENT"; then
-  rm -f "$NEW_AGENT"
-  echo "Не удалось скачать agent.py. Проверьте доступ с этого сервера:" >&2
-  echo "  curl -fsS --connect-timeout 8 --max-time 25 -o /dev/null $AGENT_URL" >&2
-  exit 1
+if [[ -n "$AGENT_SOURCE_FILE" ]]; then
+  echo "    Берём agent.py из локального файла"
+  if ! cp -- "$AGENT_SOURCE_FILE" "$NEW_AGENT"; then
+    rm -f "$NEW_AGENT"
+    echo "Не удалось скопировать файл агента: $AGENT_SOURCE_FILE" >&2
+    exit 1
+  fi
+else
+  AGENT_URL="${PANEL_URL%/}/install/agent.py"
+  echo "    Скачиваем agent.py с панели"
+  if ! curl -fsSL --connect-timeout 8 --max-time 25 --retry 2 --retry-max-time 60 \
+      "$AGENT_URL" -o "$NEW_AGENT"; then
+    rm -f "$NEW_AGENT"
+    echo "Не удалось скачать agent.py. Проверьте доступ с этого сервера:" >&2
+    echo "  curl -fsS --connect-timeout 8 --max-time 25 -o /dev/null $AGENT_URL" >&2
+    echo "Если загрузка обрывается, перенесите полный agent.py на сервер и укажите AGENT_SOURCE_FILE." >&2
+    exit 1
+  fi
 fi
 if ! grep -q "class XrayProcess" "$NEW_AGENT"; then
   rm -f "$NEW_AGENT"
-  echo "По адресу $AGENT_URL лежит не агент (похоже на страницу ошибки)" >&2
+  echo "Полученный файл не похож на agent.py" >&2
   exit 1
 fi
 
@@ -171,6 +186,12 @@ if [[ ! -x "$INSTALL_DIR/venv/bin/pip" ]]; then
     echo "Не удалось создать виртуальное окружение. Проверьте вывод Python выше." >&2
     exit 1
   fi
+fi
+
+if ! "$INSTALL_DIR/venv/bin/python" -m py_compile "$NEW_AGENT"; then
+  rm -f "$NEW_AGENT"
+  echo "Файл агента не прошёл проверку Python" >&2
+  exit 1
 fi
 
 echo "    Ставим зависимости агента через pip"
