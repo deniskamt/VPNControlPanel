@@ -77,6 +77,8 @@ class Node(Base, TimestampMixin):
     # Зонд убрал сервер из подписок: из России IP заблокирован. Сервер
     # продолжает работать и проверяться, и вернётся сам, когда заработает.
     probe_hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Возвращён вручную: последующие проверки не скрывают сервер.
+    probe_keep_visible: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # Мост: трафик людей не выходит в интернет отсюда, а уходит дальше на
     # иностранные серверы (services/bridge.py).
     bridge: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")

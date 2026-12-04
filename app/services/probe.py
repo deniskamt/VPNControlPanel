@@ -333,7 +333,7 @@ async def heal(session: AsyncSession, probe: Probe, client: NodeClient, nodes, m
         )
     try:
         done, fresh = await probe_fix.apply(
-            client, probe, nodes, todo, try_domain=domain_tester(session, client)
+            client, probe, nodes, todo, try_domain=domain_tester(session, client), session=session,
         )
     except Exception as exc:  # noqa: BLE001 — самолечение не должно ронять проверку
         logger.exception(f"Зонд {probe.name}: самолечение упало: {exc}")
@@ -431,14 +431,15 @@ def domain_tester(session: AsyncSession, client: NodeClient):
 
     users_cache: List[User] = []
 
-    async def works(node: Node) -> bool:
+    async def works(node: Node, sni: str) -> bool:
         await session.commit()
         if not users_cache:
             users_cache.extend(await load_users(session))
-        await sync_node(session, node, users=users_cache, force=True)
+        if not await sync_node(session, node, users=users_cache, force=True):
+            return False
         await asyncio.sleep(APPLY_SETTLE)
         identity = await probe_identity.load(session, create=True)
-        targets = build_targets([node], identity)
+        targets = [target for target in build_targets([node], identity) if target["sni"] == sni]
         if not targets:
             return False
         answer = await client.check([

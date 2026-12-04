@@ -195,17 +195,25 @@ async def autofix_probe(
 @router.post("/unhide/{node_id}")
 async def unhide_node(
     node_id: int,
+    keep_visible: bool = Form(default=True),
     session: AsyncSession = Depends(get_session),
     admin: Admin = Depends(web_admin),
 ):
-    """Вернуть сервер в подписки вручную, не дожидаясь зонда."""
-    node = await session.get(Node, node_id)
+    """Вернуть сервер вручную или снова разрешить его автоскрытие."""
+    node = await session.get(Node, node_id, with_for_update=True)
     if node is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
-    node.probe_hidden = False
-    await log_action(session, action="probe.unhide", actor=admin.username, target=node.name,
-                     target_type="node", message="возвращён в подписки вручную")
+    node.probe_keep_visible = keep_visible
+    if keep_visible:
+        node.probe_hidden = False
+    await log_action(
+        session, action="probe.unhide" if keep_visible else "probe.allow_hide",
+        actor=admin.username, target=node.name, target_type="node",
+        message=("возвращён в подписки, автоскрытие запрещено" if keep_visible
+                 else "автоскрытие снова разрешено"),
+    )
     await session.commit()
+    trigger_sync()
     return _back()
 
 
