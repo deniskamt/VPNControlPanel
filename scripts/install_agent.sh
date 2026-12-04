@@ -197,8 +197,11 @@ fi
 echo "    Ставим зависимости агента через pip"
 # Используем pip из виртуального окружения без отдельной загрузки обновления.
 # Диапазоны допускают колёса для свежих версий Python.
+# FastAPI 0.165.1 передаёт позиционные аргументы в get_logger, которые
+# OpenTelemetry 1.46 больше не принимает. Снимите ограничение после исправления FastAPI.
 if ! timeout --kill-after=5s 240s "$INSTALL_DIR/venv/bin/python" -m pip \
     --disable-pip-version-check --timeout 15 --retries 2 install \
+    --constraint <(printf '%s\n' 'opentelemetry-api<1.46') \
     "fastapi>=0.115.6,<1" "uvicorn>=0.34.0,<1"; then
   rm -f "$NEW_AGENT"
   echo "Не удалось установить зависимости агента. Проверьте вывод pip и доступ сервера к настроенному индексу Python-пакетов." >&2
