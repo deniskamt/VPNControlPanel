@@ -432,7 +432,7 @@ def test_search_gives_up_and_restores_old_domain(monkeypatch):
 
     async def never(node_obj, candidate):
         calls.append(probe_fix.masking.domain_for(vision.settings, node_obj.id))
-        return False
+        return candidate is None
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
     todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], recover_hidden={1})
@@ -444,3 +444,65 @@ def test_search_gives_up_and_restores_old_domain(monkeypatch):
     assert other.settings == original
     assert n.probe_hidden
     assert any("Восстановлен прежний домен" in text for text in fresh)
+
+    assert "Восстановлен прежний домен" in probe.fixes["domain_results"]["1"]["text"]
+    asyncio.run(probe_fix.apply(object(), probe, [n], probe_fix.Plan(), now=NOW))
+    assert "Восстановлен прежний домен" in probe.fixes["domain_results"]["1"]["text"]
+
+
+def test_domain_selection_checks_later_batches(monkeypatch):
+    import asyncio
+
+    from app.services import node_client
+
+    candidates = [f"c{i}.example" for i in range(30)]
+
+    class NodeAgent:
+        def __init__(self, _node):
+            pass
+
+        async def probe_domains(self, _domains):
+            return {}
+
+    class ProbeAgent:
+        batches = []
+
+        async def probe_domains(self, domains):
+            self.batches.append(domains)
+            return {"results": [
+                {"domain": domain, "ok": domain in candidates[10:]} for domain in domains
+            ]}
+
+    async def no_ip(_address):
+        return ""
+
+    monkeypatch.setattr(node_client, "NodeClient", NodeAgent)
+    monkeypatch.setattr(probe_fix, "_public_ipv4", no_ip)
+    monkeypatch.setattr(probe_fix.masking, "rank_for_node",
+                        lambda *_args: [{"domain": domain} for domain in candidates])
+    agent = ProbeAgent()
+    server = node(1)
+    result = asyncio.run(probe_fix._pick_domains(agent, server, [server], set()))
+    assert result == candidates[10:15]
+    assert agent.batches == [candidates[:10], candidates[10:20]]
+
+
+def test_search_reports_unconfirmed_config_restore(monkeypatch):
+    import asyncio
+
+    n, vision, _ = _rotation_setup(monkeypatch, ["candidate.example"])
+    n.probe_hidden = True
+
+    async def unreachable(_node, sni):
+        if sni is None:
+            return False
+        raise probe_fix.NodeError("агент сервера не применил конфигурацию")
+
+    probe = SimpleNamespace(fixes={}, auto_hide=True)
+    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], recover_hidden={1})
+    asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=unreachable))
+    result = probe.fixes["domain_results"]["1"]["text"]
+    assert "агент сервера не применил конфигурацию" in result
+    assert "применение на сервере не подтверждено" in result
+    assert probe_fix.masking.domain_for(vision.settings, 1) == "bad.example"
+    assert n.probe_hidden
