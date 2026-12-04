@@ -10,9 +10,8 @@
                  или «замерзает»). Так ТСПУ режет по SNI. Лечится сменой
                  маскировочного домена у этого сервера.
   IP заблокирован — из России не доходит ничего, из Европы сервер жив.
-                 Это не лечится: нужен новый IP у хостинга. Панель на время
-                 убирает сервер из подписок, чтобы люди не натыкались на
-                 мёртвый сервер, и возвращает, как только он заработает.
+                 Панель убирает сервер из подписок и пробует восстановить
+                 доступ на скрытых серверах с REALITY.
 
 Решение (plan) отделено от исполнения (apply): первое — чистая функция и
 проверяется тестами, второе ходит в сеть и меняет базу.
@@ -35,9 +34,6 @@ from app.services import masking, ports
 CONFIRM_AFTER = 2
 # Не дёргать порт подключения чаще: каждая смена — обновление подписок.
 PORT_COOLDOWN = timedelta(hours=6)
-# Домен сервера: не чаще раза в 20 минут и не больше трёх раз в сутки.
-DOMAIN_COOLDOWN = timedelta(minutes=20)
-DOMAIN_DAILY_LIMIT = 3
 # Сколько кандидатов в домены проверять из России за раз.
 DOMAIN_CANDIDATES = 10
 # Сколько записей «что сделал зонд» хранить.
@@ -73,6 +69,7 @@ class Plan:
     # (подключение, серверы, до которых из России вообще что-то доходит)
     move_ports: List[Tuple[int, List[int]]] = field(default_factory=list)
     rotate_domains: List[Tuple[int, str]] = field(default_factory=list)  # (сервер, домен)
+    recover_hidden: Set[int] = field(default_factory=set)
     notes: Dict[str, str] = field(default_factory=dict)            # ключ → текст
     # Выставляет apply: поменялся конфиг серверов (порт или домен).
     config_changed: bool = False
@@ -172,12 +169,12 @@ def plan(
         if view.ip_blocked:
             result.notes[f"ip:{node.id}"] = (
                 f"{node.name}: IP заблокирован в России (из Европы сервер работает) — "
-                "нужен новый IP у хостинга"
+                "доступность по IP и порту не подтверждена"
             )
         elif view.unusable:
             result.notes[f"cut:{node.id}"] = (
                 f"{node.name}: из России не работает ни одно подключение — рукопожатие "
-                "проходит, а данные режут. Убран из подписок; поможет новый IP"
+                "проходит, а загрузка не удалась"
             )
         elif view.dead:
             result.notes[f"dead:{node.id}"] = (
@@ -185,7 +182,7 @@ def plan(
                 "или закрыт файрволом"
             )
         if getattr(node, "probe_hidden", False):
-            if not auto_hide:
+            if not auto_hide or getattr(node, "probe_keep_visible", False):
                 result.unhide.append(node.id)
                 continue
             hides = recent_hides(history, node.id, now)
@@ -220,7 +217,7 @@ def plan(
             ]
             for view in blocked:
                 node = by_id[view.node_id]
-                if getattr(node, "probe_hidden", False):
+                if getattr(node, "probe_hidden", False) or getattr(node, "probe_keep_visible", False):
                     continue
                 if len([n for n in visible if n.id != node.id]) < 1:
                     break  # последний видимый сервер не прячем никогда
@@ -278,42 +275,23 @@ def plan(
                 continue
             result.move_ports.append((inbound_id, reachable))
 
-    # --- Домен режут: сменить маскировку у сервера --------------------------
     if auto_domain:
-        for view in views.values():
-            node = by_id.get(view.node_id)
-            if node is None or view.ip_blocked or view.dead or node.status != NodeStatus.connected:
+        for node in enabled:
+            hidden = getattr(node, "probe_hidden", False) or node.id in result.hide
+            if (not hidden or node.id in result.unhide or getattr(node, "probe_keep_visible", False)
+                    or node.status != NodeStatus.connected):
                 continue
-            reality = [e for e in view.entries if e.get("security") == SecurityType.reality.value]
-            for sni in sorted({e.get("sni") for e in reality if e.get("sni")}):
-                same = [e for e in reality if e.get("sni") == sni]
-                if any(e.get("state") == "ok" for e in same):
-                    continue  # с этим доменом что-то работает — дело не в нём
-                if not any(_confirmed(e) and _tls(e).get("ok") for e in same):
-                    continue  # рукопожатие не проходит — это порт или IP
-                state = (history.get("nodes") or {}).get(str(node.id), {})
-                changes = [
-                    datetime.fromisoformat(at) for at in state.get("domain_changes", [])
-                    if now - datetime.fromisoformat(at) < timedelta(days=1)
-                ]
-                if changes and now - max(changes) < DOMAIN_COOLDOWN:
-                    continue
-                if len(changes) >= DOMAIN_DAILY_LIMIT:
-                    result.notes[f"domain-limit:{node.id}"] = (
-                        f"{node.name}: домен меняли {len(changes)} раза за сутки — не помогает. "
-                        "Похоже, IP под замедлением: нужен новый IP"
-                    )
-                    continue
+            view = views.get(node.id)
+            if view is None or not all(_confirmed(entry) for entry in view.entries):
+                continue
+            sni = next((
+                entry["sni"] for entry in view.entries
+                if entry.get("security") == SecurityType.reality.value and entry.get("sni")
+            ), None)
+            if sni:
                 result.rotate_domains.append((node.id, sni))
+                result.recover_hidden.add(node.id)
 
-    # Сначала пробуем сменить домен — убирать из подписок рано: скрываем
-    # «режут данные», только когда менять домен уже нечего или нельзя.
-    rotating = {node_id for node_id, _ in result.rotate_domains}
-    for node_id in rotating:
-        view = views.get(node_id)
-        if view is not None and view.unusable and not view.ip_blocked and node_id in result.hide:
-            result.hide.remove(node_id)
-            result.notes.pop(f"cut:{node_id}", None)
     return result
 
 
@@ -445,21 +423,27 @@ async def _pick_domains(client, node, nodes: Sequence[Any], avoid: Set[str]) -> 
     return [domain for domain in candidates if domain in opens]
 
 
-def _set_node_domain(inbound, node_id: int, domain: str) -> None:
+def _set_node_domain(inbound, node_id: int, domain: Optional[str]) -> None:
     settings = dict(inbound.settings or {})
     domains = dict(masking.node_domains(settings))
-    domains[str(node_id)] = domain
-    settings[masking.NODE_DOMAINS_KEY] = domains
+    if domain is None:
+        domains.pop(str(node_id), None)
+    else:
+        domains[str(node_id)] = domain
+    if domains:
+        settings[masking.NODE_DOMAINS_KEY] = domains
+    else:
+        settings.pop(masking.NODE_DOMAINS_KEY, None)
     inbound.settings = settings  # новый словарь — иначе JSON-колонка не сохранится
 
 
 async def apply(
     client, probe, nodes: Sequence[Any], todo: Plan, now: Optional[datetime] = None,
-    try_domain=None,
+    try_domain=None, *, session=None,
 ) -> Tuple[List[str], List[str]]:
     """Выполнить план. Возвращает (что сделано, о чём сообщить впервые).
 
-    try_domain(node) -> bool — проверка «работает ли сервер сейчас» (залить
+    try_domain(node, sni) -> bool — проверка «работает ли сервер сейчас» (залить
     конфиг и подключиться через него из России). Если она передана, домен
     не меняется вслепую один раз, а перебирается, пока не найдётся рабочий."""
     now = now or datetime.utcnow()
@@ -478,8 +462,28 @@ async def apply(
             text = f"{node.name}: снова в подписке — автоскрытие выключено"
         done.append(text)
 
-    for node_id in todo.hide:
+    hidden_ids = todo.hide
+    if session is not None and hidden_ids:
+        from sqlalchemy import update
+
+        from app.models.node import Node
+
+        # Ручной возврат может произойти во время сетевых проверок зонда.
+        changed = await session.scalars(
+            update(Node)
+            .where(
+                Node.id.in_(hidden_ids), Node.probe_keep_visible.is_(False),
+                Node.is_enabled.is_(True), Node.bridge.is_(False),
+            )
+            .values(probe_hidden=True)
+            .returning(Node.id)
+        )
+        hidden_ids = list(changed)
+
+    for node_id in hidden_ids:
         node = by_id[node_id]
+        if getattr(node, "probe_keep_visible", False):
+            continue
         node.probe_hidden = True
         state = dict(history["nodes"].get(str(node_id)) or {})
         state["hidden_at"] = [
@@ -487,8 +491,9 @@ async def apply(
             if now - datetime.fromisoformat(at) < FLAP_WINDOW
         ] + [now.isoformat()]
         history["nodes"][str(node_id)] = state
-        done.append(f"{node.name}: убран из подписок, пока IP заблокирован в России — "
-                    "вернётся сам, когда заработает")
+        done.append(f"{node.name}: убран из подписок — ни одно подключение не работает")
+    if session is not None and (todo.unhide or hidden_ids):
+        await session.commit()
 
     for inbound_id, russian_ids in todo.move_ports:
         inbound = next(i for n in nodes for i in n.inbounds if i.id == inbound_id)
@@ -512,7 +517,7 @@ async def apply(
         state = dict(history["nodes"].get(str(node_id)) or {})
         bad = list(dict.fromkeys((state.get("bad_domains") or []) + [sni]))[-50:]
         if try_domain is not None:
-            text = await _search_domain(client, node, nodes, sni, bad, try_domain, todo)
+            text = await _search_domain(client, node, nodes, sni, bad, try_domain, todo, session)
             state["bad_domains"] = bad[-50:]
             state["domain_changes"] = [
                 at for at in state.get("domain_changes", [])
@@ -521,6 +526,12 @@ async def apply(
             history["nodes"][str(node_id)] = state
             if text:
                 done.append(text)
+                if node_id in todo.recover_hidden:
+                    node.probe_hidden = False
+                    todo.notes.pop(f"ip:{node_id}", None)
+                    todo.notes.pop(f"cut:{node_id}", None)
+                    todo.notes.pop(f"dead:{node_id}", None)
+                    done.append(f"{node.name}: возвращён в подписки после успешной проверки")
             continue
         domain = await _pick_domain(client, node, nodes, set(bad))
         state["bad_domains"] = bad
@@ -558,23 +569,37 @@ async def apply(
     return done, fresh
 
 
-MAX_DOMAIN_TRIES = 8
+MAX_DOMAIN_TRIES = 5
 
 
-async def _search_domain(client, node, nodes, sni: str, bad: List[str], try_domain, todo: Plan) -> Optional[str]:
+async def _search_domain(
+    client, node, nodes, sni: str, bad: List[str], try_domain, todo: Plan, session=None,
+) -> Optional[str]:
     """Перебирать домены, пока сервер не заработает из России.
 
     Каждый кандидат ставится серверу по-настоящему, конфиг заливается, и
     зонд подключается через сервер: туннель и загрузка. Заработало — домен
     остаётся. Ни один не помог — возвращаем прежний (людям лишняя смена ни к
     чему) и сообщаем: похоже, режут сам IP."""
+    automatic = node.id in todo.recover_hidden
+    if automatic and session is not None:
+        await session.refresh(node, ["probe_hidden", "probe_keep_visible", "is_enabled"])
+        if not node.is_enabled or not node.probe_hidden or node.probe_keep_visible:
+            return None
+
     inbounds = [
         inbound for inbound in node.inbounds
-        if inbound.security == SecurityType.reality and masking.domain_for(inbound.settings, node.id) == sni
+        if inbound.is_enabled and inbound.security == SecurityType.reality
+        and (automatic or masking.domain_for(inbound.settings, node.id) == sni)
     ]
     if not inbounds:
         return None
-    candidates = (await _pick_domains(client, node, nodes, set(bad)))[:MAX_DOMAIN_TRIES]
+
+    originals = [(inbound, masking.node_domains(inbound.settings or {}).get(str(node.id)))
+                 for inbound in inbounds]
+    avoid = set(bad)
+    avoid.update(masking.domain_for(inbound.settings, node.id) for inbound in inbounds)
+    candidates = list(dict.fromkeys(await _pick_domains(client, node, nodes, avoid)))[:MAX_DOMAIN_TRIES]
     if not candidates:
         todo.notes[f"domain-none:{node.id}"] = (
             f"{node.name}: домен {sni} режут, а замены, которая открывается из России, "
@@ -583,12 +608,16 @@ async def _search_domain(client, node, nodes, sni: str, bad: List[str], try_doma
         return None
     tried: List[str] = []
     for domain in candidates:
+        if automatic and session is not None:
+            await session.refresh(node, ["probe_hidden", "probe_keep_visible", "is_enabled"])
+            if not node.is_enabled or not node.probe_hidden or node.probe_keep_visible:
+                break
         for inbound in inbounds:
             _set_node_domain(inbound, node.id, domain)
         tried.append(domain)
         logger.info(f"Зонд: {node.name} — пробую домен {domain} ({len(tried)}/{len(candidates)})")
         try:
-            works = await try_domain(node)
+            works = await try_domain(node, domain)
         except Exception as exc:  # noqa: BLE001 — сбой проверки = домен не подтвердился
             logger.warning(f"Зонд: проверка {node.name} с {domain} не удалась: {exc}")
             works = False
@@ -597,15 +626,17 @@ async def _search_domain(client, node, nodes, sni: str, bad: List[str], try_doma
             return (f"{node.name}: подобран рабочий домен {domain} вместо {sni} "
                     f"(попыток: {len(tried)}) — проверено подключением из России")
         bad.append(domain)
-    for inbound in inbounds:
-        _set_node_domain(inbound, node.id, sni)
+    if not tried:
+        return None
+    for inbound, original in originals:
+        _set_node_domain(inbound, node.id, original)
     try:
-        await try_domain(node)  # вернуть серверу прежний конфиг
+        await try_domain(node, sni)  # вернуть серверу прежний конфиг
     except Exception:  # noqa: BLE001
         pass
     todo.notes[f"domain-search:{node.id}"] = (
         f"{node.name}: перебрал {len(tried)} доменов ({', '.join(tried)}) — ни с одним не "
-        "работает из России. Похоже, режут сам IP: нужен новый IP"
+        "работает из России. Восстановлен прежний домен"
     )
     return None
 

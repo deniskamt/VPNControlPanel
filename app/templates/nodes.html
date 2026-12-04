@@ -231,7 +231,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
     <form method="post" action="/probes/{{ probe.id }}/autofix" class="probe-autofix-form">
       <b>Исправлять самому:</b>
       <label title="Если до порта подключения из России не доходит, а остальные порты сервера открыты — перенести подключение на свободный порт, который проходит"><input type="checkbox" name="auto_port" {% if probe.auto_port %}checked{% endif %}> порт</label>
-      <label title="Если рукопожатие проходит, а данные режут — подобрать серверу новый маскировочный домен: соседа по подсети или из каталога, который открывается из России"><input type="checkbox" name="auto_domain" {% if probe.auto_domain %}checked{% endif %}> маскировочный домен</label>
+      <label title="Перебрать до пяти доменов за проверку для каждого скрытого нерабочего сервера с REALITY"><input type="checkbox" name="auto_domain" {% if probe.auto_domain %}checked{% endif %}> маскировочный домен</label>
       <label title="Если IP сервера заблокирован в России — убрать сервер из подписок, пока не заработает. Больше половины серверов разом не скрывается"><input type="checkbox" name="auto_hide" {% if probe.auto_hide %}checked{% endif %}> скрывать заблокированные серверы</label>
       <button class="small" type="submit">Сохранить</button>
     </form>
@@ -241,9 +241,23 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
       <div class="probe-hidden-item">
         <span class="badge warn">убран из подписок</span>
         {{ flag(node.country) }} <b>{{ node.name }}</b>
-        <span class="muted">— IP заблокирован в России, вернётся сам, когда заработает. Нужен новый IP у хостинга.</span>
+        <span class="muted">— вернётся после успешного подбора домена или стабильной работы.</span>
         <form class="inline" method="post" action="/probes/unhide/{{ node.id }}">
-          <button class="small" type="submit">Вернуть сейчас</button>
+          <button class="small" type="submit" title="Вернуть сервер и запретить его автоскрытие">Вернуть сейчас</button>
+        </form>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if panel.pinned %}
+    <div class="probe-hidden">
+      {% for node in panel.pinned %}
+      <div class="probe-hidden-item">
+        <span class="badge ok">автоскрытие отключено</span>
+        {{ flag(node.country) }} <b>{{ node.name }}</b>
+        <form class="inline" method="post" action="/probes/unhide/{{ node.id }}">
+          <input type="hidden" name="keep_visible" value="false">
+          <button class="small" type="submit">Разрешить автоскрытие</button>
         </form>
       </div>
       {% endfor %}
@@ -338,7 +352,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
             {% if row.security == 'reality' and row.node_id not in shown.ids and probe.is_enabled %}
             {% set shown.ids = shown.ids + [row.node_id] %}
             <form class="inline" method="post" action="/probes/{{ probe.id }}/find-domain/{{ row.node_id }}"
-                  data-confirm="Перебирать домены для {{ row.node }}, пока он не заработает из России? Каждый вариант ставится на сервер и проверяется подключением — до нескольких минут, подключения на нём будут коротко прерываться.">
+                  data-confirm="Проверить до пяти доменов для {{ row.node }}? Каждый вариант ставится на сервер и проверяется подключением — до нескольких минут, подключения на нём будут коротко прерываться.">
               <button class="small" type="submit" {% if panel.running or panel.healing %}disabled{% endif %}>Подобрать рабочий домен</button>
             </form>
             {% endif %}
