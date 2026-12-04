@@ -147,30 +147,45 @@ fi
 
 echo "==> Ставим агента в $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
-# Скачиваем рядом и только потом подменяем: если панель ответит 502 (например,
-# её как раз перезапускают), рабочий агент останется на месте.
 NEW_AGENT="$INSTALL_DIR/agent.py.new"
-if ! curl -fsSL "${PANEL_URL%/}/install/agent.py" -o "$NEW_AGENT"; then
+AGENT_URL="${PANEL_URL%/}/install/agent.py"
+
+echo "    Скачиваем agent.py с панели"
+if ! curl -fsSL --connect-timeout 8 --max-time 25 --retry 2 --retry-max-time 60 \
+    "$AGENT_URL" -o "$NEW_AGENT"; then
   rm -f "$NEW_AGENT"
-  echo "Не удалось скачать agent.py с ${PANEL_URL%/}" >&2
-  echo "Проверьте, что панель отвечает: curl -I ${PANEL_URL%/}/healthz" >&2
-  [[ -f "$INSTALL_DIR/agent.py" ]] && echo "Прежний агент не тронут, он продолжает работать" >&2
+  echo "Не удалось скачать agent.py. Проверьте доступ с этого сервера:" >&2
+  echo "  curl -fsS --connect-timeout 8 --max-time 25 -o /dev/null $AGENT_URL" >&2
   exit 1
 fi
 if ! grep -q "class XrayProcess" "$NEW_AGENT"; then
   rm -f "$NEW_AGENT"
-  echo "По адресу ${PANEL_URL%/}/install/agent.py лежит не агент (похоже на страницу ошибки)" >&2
+  echo "По адресу $AGENT_URL лежит не агент (похоже на страницу ошибки)" >&2
   exit 1
 fi
-mv "$NEW_AGENT" "$INSTALL_DIR/agent.py"
 
-if [[ ! -d "$INSTALL_DIR/venv" ]]; then
-  python3 -m venv "$INSTALL_DIR/venv"
+if [[ ! -x "$INSTALL_DIR/venv/bin/pip" ]]; then
+  echo "    Создаём виртуальное окружение Python"
+  if ! timeout --kill-after=5s 120s python3 -m venv "$INSTALL_DIR/venv"; then
+    rm -f "$NEW_AGENT"
+    echo "Не удалось создать виртуальное окружение. Проверьте вывод Python выше." >&2
+    exit 1
+  fi
 fi
-"$INSTALL_DIR/venv/bin/pip" install --quiet --upgrade pip
-# Диапазоны, а не точные версии: на свежих Ubuntu системный Python новее,
-# и жёсткий пин отправил бы pip собирать pydantic-core из исходников.
-"$INSTALL_DIR/venv/bin/pip" install --quiet "fastapi>=0.115.6,<1" "uvicorn>=0.34.0,<1"
+
+echo "    Ставим зависимости агента через pip"
+# Используем pip из виртуального окружения без отдельной загрузки обновления.
+# Диапазоны допускают колёса для свежих версий Python.
+if ! timeout --kill-after=5s 240s "$INSTALL_DIR/venv/bin/python" -m pip \
+    --disable-pip-version-check --timeout 15 --retries 2 install \
+    "fastapi>=0.115.6,<1" "uvicorn>=0.34.0,<1"; then
+  rm -f "$NEW_AGENT"
+  echo "Не удалось установить зависимости агента. Проверьте вывод pip и доступ сервера к настроенному индексу Python-пакетов." >&2
+  exit 1
+fi
+
+# До успешной установки зависимостей оставляем прежний файл агента на месте.
+mv "$NEW_AGENT" "$INSTALL_DIR/agent.py"
 
 cat > "$INSTALL_DIR/agent.env" <<EOF
 AGENT_TOKEN=${AGENT_TOKEN}
