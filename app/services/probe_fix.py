@@ -23,19 +23,23 @@ import asyncio
 import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from html import escape
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from loguru import logger
 
 from app.models.enums import NodeStatus, ProxyType, SecurityType
 from app.services import masking, ports
+from app.services.node_client import NodeError
 
 # Подтверждённая поломка — столько провалов подряд (как для уведомлений).
 CONFIRM_AFTER = 2
 # Не дёргать порт подключения чаще: каждая смена — обновление подписок.
 PORT_COOLDOWN = timedelta(hours=6)
 # Сколько кандидатов в домены проверять из России за раз.
-DOMAIN_CANDIDATES = 10
+DOMAIN_CHECK_BATCH = 10
+# Сколько доменов можно применить на сервере за один подбор.
+MAX_DOMAIN_TRIES = 5
 # Сколько записей «что сделал зонд» хранить.
 LOG_SIZE = 30
 # Возврат скрытого сервера: столько удачных проверок подряд (15 мин каждая).
@@ -275,22 +279,31 @@ def plan(
                 continue
             result.move_ports.append((inbound_id, reachable))
 
-    if auto_domain:
-        for node in enabled:
-            hidden = getattr(node, "probe_hidden", False) or node.id in result.hide
-            if (not hidden or node.id in result.unhide or getattr(node, "probe_keep_visible", False)
-                    or node.status != NodeStatus.connected):
-                continue
-            view = views.get(node.id)
-            if view is None or not all(_confirmed(entry) for entry in view.entries):
-                continue
-            sni = next((
-                entry["sni"] for entry in view.entries
-                if entry.get("security") == SecurityType.reality.value and entry.get("sni")
-            ), None)
-            if sni:
-                result.rotate_domains.append((node.id, sni))
-                result.recover_hidden.add(node.id)
+    for node in enabled:
+        hidden = getattr(node, "probe_hidden", False) or node.id in result.hide
+        if not hidden or node.id in result.unhide or getattr(node, "probe_keep_visible", False):
+            continue
+        view = views.get(node.id)
+        if view is None or any(entry.get("state") == "ok" for entry in view.entries):
+            continue
+        sni = next((
+            entry["sni"] for entry in view.entries
+            if entry.get("security") == SecurityType.reality.value and entry.get("sni")
+        ), None)
+        reason = None
+        if not auto_domain:
+            reason = "автоподбор домена выключен"
+        elif not sni:
+            reason = "зонд не видит подключения REALITY с SNI"
+        elif node.status != NodeStatus.connected:
+            reason = "агент сервера ещё не принял конфигурацию"
+        elif not all(_confirmed(entry) for entry in view.entries):
+            reason = "нужны два неудачных прогона подряд по всем подключениям"
+        if reason:
+            result.notes[f"domain-skip:{node.id}"] = f"{node.name}: {reason}"
+            continue
+        result.rotate_domains.append((node.id, sni))
+        result.recover_hidden.add(node.id)
 
     return result
 
@@ -384,14 +397,18 @@ def _taken_domains(nodes: Sequence[Any], except_node: int) -> Set[str]:
 
 
 async def _pick_domain(client, node, nodes: Sequence[Any], avoid: Set[str]) -> Optional[str]:
-    found = await _pick_domains(client, node, nodes, avoid)
+    try:
+        found = await _pick_domains(client, node, nodes, avoid)
+    except NodeError as exc:
+        logger.warning(f"Зонд: подбор домена для {node.name} прерван: {exc}")
+        return None
     return found[0] if found else None
 
 
 async def _pick_domains(client, node, nodes: Sequence[Any], avoid: Set[str]) -> List[str]:
     """Новый домен для сервера: годный от него самого (TLS 1.3, h2) и
     открывающийся из России. Сначала соседи по подсети, потом каталог."""
-    from app.services.node_client import NodeClient, NodeError
+    from app.services.node_client import NodeClient
 
     taken = _taken_domains(nodes, node.id) | avoid | set(masking.DISCOURAGED)
     agent = NodeClient(node)
@@ -406,21 +423,29 @@ async def _pick_domains(client, node, nodes: Sequence[Any], avoid: Set[str]) -> 
     try:
         probed = (await agent.probe_domains(list(masking.RECOMMENDED))).get("results", [])
     except NodeError as exc:
+        if not neighbors:
+            raise
         logger.info(f"Зонд: домены с {node.name} не проверены: {exc}")
     # Тот же порядок, что у кнопки «Подобрать лучший домен»: соседи из своей
     # /24, остальные соседи, нишевые домены своей страны, остальной каталог.
     candidates = [item["domain"] for item in masking.rank_for_node(
         ip, getattr(node, "country", None), neighbors, probed, taken)]
-    candidates = [d for d in dict.fromkeys(candidates) if d not in taken][:DOMAIN_CANDIDATES]
-    if not candidates:
-        return []
-    try:
-        answer = await client.probe_domains(candidates)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"Зонд: домены из России не проверены: {exc}")
-        return []
-    opens = {item["domain"] for item in answer.get("results", []) if item.get("ok")}
-    return [domain for domain in candidates if domain in opens]
+    candidates = [domain for domain in dict.fromkeys(candidates) if domain not in taken]
+    found: List[str] = []
+    for offset in range(0, len(candidates), DOMAIN_CHECK_BATCH):
+        batch = candidates[offset:offset + DOMAIN_CHECK_BATCH]
+        try:
+            answer = await client.probe_domains(batch)
+        except NodeError as exc:
+            logger.warning(f"Зонд: домены из России не проверены: {exc}")
+            if found:
+                break
+            raise
+        opens = {item["domain"] for item in answer.get("results", []) if item.get("ok")}
+        found.extend(domain for domain in batch if domain in opens)
+        if len(found) >= MAX_DOMAIN_TRIES:
+            break
+    return found[:MAX_DOMAIN_TRIES]
 
 
 def _set_node_domain(inbound, node_id: int, domain: Optional[str]) -> None:
@@ -443,9 +468,8 @@ async def apply(
 ) -> Tuple[List[str], List[str]]:
     """Выполнить план. Возвращает (что сделано, о чём сообщить впервые).
 
-    try_domain(node, sni) -> bool — проверка «работает ли сервер сейчас» (залить
-    конфиг и подключиться через него из России). Если она передана, домен
-    не меняется вслепую один раз, а перебирается, пока не найдётся рабочий."""
+    try_domain(node, sni) применяет конфигурацию и проверяет подключение
+    из России. С sni=None только применяет конфигурацию при восстановлении."""
     now = now or datetime.utcnow()
     history: Dict[str, Any] = {key: (dict(value) if isinstance(value, dict) else value)
                                for key, value in (probe.fixes or {}).items()}
@@ -512,12 +536,23 @@ async def apply(
         done.append(f"{inbound.tag}: порт {old} → {port} (порт {old} режут из России). "
                     "Ссылки у людей обновятся вместе с подпиской")
 
+    domain_results = dict(history.get("domain_results") or {})
     for node_id, sni in todo.rotate_domains:
         node = by_id[node_id]
         state = dict(history["nodes"].get(str(node_id)) or {})
         bad = list(dict.fromkeys((state.get("bad_domains") or []) + [sni]))[-50:]
         if try_domain is not None:
-            text = await _search_domain(client, node, nodes, sni, bad, try_domain, todo, session)
+            try:
+                text = await _search_domain(client, node, nodes, sni, bad, try_domain, todo, session)
+            except NodeError as exc:
+                logger.warning(f"Зонд: подбор домена для {node.name} прерван: {exc}")
+                todo.notes[f"domain-search:{node_id}"] = (
+                    f"{node.name}: подбор прерван на предварительной проверке — {exc}"
+                )
+                text = None
+            outcome = text or todo.notes.get(f"domain-search:{node_id}")
+            if outcome:
+                domain_results[str(node_id)] = {"at": now.isoformat(), "text": outcome}
             state["bad_domains"] = bad[-50:]
             state["domain_changes"] = [
                 at for at in state.get("domain_changes", [])
@@ -564,12 +599,13 @@ async def apply(
     }
     for text in done:
         _log(history, text, now)
+    history["domain_results"] = {
+        str(node_id): domain_results[str(node_id)]
+        for node_id in by_id if str(node_id) in domain_results
+    }
     history["open"] = list(todo.notes.values())
     probe.fixes = history
     return done, fresh
-
-
-MAX_DOMAIN_TRIES = 5
 
 
 async def _search_domain(
@@ -601,16 +637,18 @@ async def _search_domain(
     avoid.update(masking.domain_for(inbound.settings, node.id) for inbound in inbounds)
     candidates = list(dict.fromkeys(await _pick_domains(client, node, nodes, avoid)))[:MAX_DOMAIN_TRIES]
     if not candidates:
-        todo.notes[f"domain-none:{node.id}"] = (
-            f"{node.name}: домен {sni} режут, а замены, которая открывается из России, "
-            "не нашлось — подберите домен на странице «Маскировка»"
+        todo.notes[f"domain-search:{node.id}"] = (
+            f"{node.name}: ни один новый домен не прошёл предварительную проверку. "
+            f"Текущий домен {sni} сохранён"
         )
         return None
     tried: List[str] = []
+    check_error = None
     for domain in candidates:
         if automatic and session is not None:
             await session.refresh(node, ["probe_hidden", "probe_keep_visible", "is_enabled"])
             if not node.is_enabled or not node.probe_hidden or node.probe_keep_visible:
+                check_error = "изменился статус сервера в подписке"
                 break
         for inbound in inbounds:
             _set_node_domain(inbound, node.id, domain)
@@ -618,9 +656,10 @@ async def _search_domain(
         logger.info(f"Зонд: {node.name} — пробую домен {domain} ({len(tried)}/{len(candidates)})")
         try:
             works = await try_domain(node, domain)
-        except Exception as exc:  # noqa: BLE001 — сбой проверки = домен не подтвердился
+        except Exception as exc:  # noqa: BLE001 — прерываем подбор и восстанавливаем настройки
             logger.warning(f"Зонд: проверка {node.name} с {domain} не удалась: {exc}")
-            works = False
+            check_error = str(exc) if isinstance(exc, NodeError) else "ошибка проверки подключения"
+            break
         if works:
             todo.config_changed = True
             return (f"{node.name}: подобран рабочий домен {domain} вместо {sni} "
@@ -631,12 +670,20 @@ async def _search_domain(
     for inbound, original in originals:
         _set_node_domain(inbound, node.id, original)
     try:
-        await try_domain(node, sni)  # вернуть серверу прежний конфиг
-    except Exception:  # noqa: BLE001
-        pass
+        restored = await try_domain(node, None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Зонд: восстановление домена {node.name} не подтверждено: {exc}")
+        restored = False
+    restoration = (
+        "Восстановлен прежний домен" if restored else
+        "Прежний домен сохранён в панели, применение на сервере не подтверждено"
+    )
+    outcome = (
+        f"проверка прервана — {check_error}" if check_error else
+        "ни один домен не заработал из России"
+    )
     todo.notes[f"domain-search:{node.id}"] = (
-        f"{node.name}: перебрал {len(tried)} доменов ({', '.join(tried)}) — ни с одним не "
-        "работает из России. Восстановлен прежний домен"
+        f"{node.name}: {outcome} ({', '.join(tried)}). {restoration}"
     )
     return None
 
@@ -644,11 +691,11 @@ async def _search_domain(
 def report(probe_name: str, done: List[str], fresh: List[str]) -> str:
     lines: List[str] = []
     if done:
-        lines.append(f"🛠 <b>Зонд «{probe_name}» исправил сам</b>")
-        lines += [f"• {text}" for text in done]
+        lines.append(f"🛠 <b>Зонд «{escape(probe_name)}» исправил сам</b>")
+        lines += [f"• {escape(text)}" for text in done]
     if fresh:
         if lines:
             lines.append("")
         lines.append("⚠️ <b>Сам не исправить</b>")
-        lines += [f"• {text}" for text in fresh]
+        lines += [f"• {escape(text)}" for text in fresh]
     return "\n".join(lines)

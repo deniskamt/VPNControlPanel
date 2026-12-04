@@ -431,17 +431,19 @@ def domain_tester(session: AsyncSession, client: NodeClient):
 
     users_cache: List[User] = []
 
-    async def works(node: Node, sni: str) -> bool:
+    async def works(node: Node, sni: Optional[str]) -> bool:
         await session.commit()
         if not users_cache:
             users_cache.extend(await load_users(session))
         if not await sync_node(session, node, users=users_cache, force=True):
-            return False
+            raise NodeError("агент сервера не применил конфигурацию")
+        if sni is None:
+            return True
         await asyncio.sleep(APPLY_SETTLE)
         identity = await probe_identity.load(session, create=True)
         targets = [target for target in build_targets([node], identity) if target["sni"] == sni]
         if not targets:
-            return False
+            raise NodeError("у зонда нет подключения с новым SNI. Проверьте SNI в настройках хостов")
         answer = await client.check([
             {key: target[key] for key in ("key", "outbound", "host", "port", "sni")}
             for target in targets

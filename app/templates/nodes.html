@@ -271,6 +271,16 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
       </ul>
     </div>
     {% endif %}
+    {% if panel.domain_results %}
+    <details class="probe-log">
+      <summary>Последний подбор домена по серверам</summary>
+      <ul>
+        {% for item in panel.domain_results %}
+        <li><span class="muted nowrap">{{ item.at | ago }}</span> — {{ item.text }}</li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
     {% if panel.log %}
     <details class="probe-log" {% if panel.log and panel.log[0].at and (now() - panel.log[0].at).total_seconds() < 86400 %}open{% endif %}>
       <summary>Что зонд исправил сам</summary>

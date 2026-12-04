@@ -167,6 +167,13 @@ async def _probe_panels(session: AsyncSession, nodes: List[Node]) -> List[Dict]:
             "hidden": [node for node in nodes if node.probe_hidden],
             "pinned": [node for node in nodes if node.probe_keep_visible],
             "open": (probe.fixes or {}).get("open", []),
+            "domain_results": [
+                dict(item, at=_parse_time(item.get("at")))
+                for item in sorted(
+                    (probe.fixes or {}).get("domain_results", {}).values(),
+                    key=lambda item: item.get("at") or "", reverse=True,
+                )
+            ],
             "bridge": next(
                 (n for n in nodes if n.bridge and n.agent_token == probe.agent_token), None
             ),
