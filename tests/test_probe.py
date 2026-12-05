@@ -229,3 +229,45 @@ def test_one_missed_run_is_not_an_error():
     assert p.status == "error" and "2 проверки подряд" in p.message
     probe._reachable(p)
     assert p.fixes["misses"] == 0
+
+
+def test_domain_tester_validates_only_selected_inbounds(monkeypatch):
+    import asyncio
+
+    from app.services import node_manager
+
+    selected = make_inbound(id=1)
+    unrelated = make_inbound(id=2)
+    server = make_node([selected, unrelated])
+    commits = []
+
+    class Session:
+        async def commit(self):
+            commits.append(True)
+
+    class Agent:
+        async def check(self, targets):
+            assert [target["key"] for target in targets] == ["1:1:0"]
+            return {"results": [
+                _result("1:1:0", tunnel=False),
+                _result("1:2:0"),
+            ]}
+
+    async def load_users(session):
+        return [key()]
+
+    async def sync_node(session, node, *, users, force):
+        assert node is server and force
+        return True
+
+    async def identity(session, *, create):
+        return key()
+
+    monkeypatch.setattr(node_manager, "load_users", load_users)
+    monkeypatch.setattr(node_manager, "sync_node", sync_node)
+    monkeypatch.setattr(probe_identity, "load", identity)
+    monkeypatch.setattr(probe, "APPLY_SETTLE", 0)
+
+    tester = probe.domain_tester(Session(), Agent())
+    assert asyncio.run(tester(server, "www.microsoft.com", {1})) == set()
+    assert commits == [True]

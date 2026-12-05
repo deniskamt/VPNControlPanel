@@ -231,7 +231,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
     <form method="post" action="/probes/{{ probe.id }}/autofix" class="probe-autofix-form">
       <b>Исправлять самому:</b>
       <label title="Если до порта подключения из России не доходит, а остальные порты сервера открыты — перенести подключение на свободный порт, который проходит"><input type="checkbox" name="auto_port" {% if probe.auto_port %}checked{% endif %}> порт</label>
-      <label title="Перебрать до пяти доменов за проверку для каждого скрытого нерабочего сервера с REALITY"><input type="checkbox" name="auto_domain" {% if probe.auto_domain %}checked{% endif %}> маскировочный домен</label>
+      <label title="Проверять до пяти доменов на сервере с нерабочими подключениями REALITY, в том числе когда сервер в подписке"><input type="checkbox" name="auto_domain" {% if probe.auto_domain %}checked{% endif %}> маскировочный домен</label>
       <label title="Если IP сервера заблокирован в России — убрать сервер из подписок, пока не заработает. Больше половины серверов разом не скрывается"><input type="checkbox" name="auto_hide" {% if probe.auto_hide %}checked{% endif %}> скрывать заблокированные серверы</label>
       <button class="small" type="submit">Сохранить</button>
     </form>

@@ -424,30 +424,39 @@ APPLY_SETTLE = 4
 
 def domain_tester(session: AsyncSession, client: NodeClient):
     """Проверка для перебора доменов: сохранить, залить конфиг на сервер и
-    подключиться через него из России. True — хоть одно подключение сервера
-    работает полностью (туннель и загрузка)."""
+    подключиться через него из России и вернуть рабочие подключения
+    (туннель и загрузка)."""
     from app.services.node_manager import load_users, sync_node
 
     users_cache: List[User] = []
 
-    async def works(node: Node, sni: Optional[str]) -> bool:
+    async def works(node: Node, sni: Optional[str], inbound_ids: set[int]) -> set[int]:
         await session.commit()
         if not users_cache:
             users_cache.extend(await load_users(session))
         if not await sync_node(session, node, users=users_cache, force=True):
             raise NodeError("агент сервера не применил конфигурацию")
         if sni is None:
-            return True
+            return set()
         await asyncio.sleep(APPLY_SETTLE)
         identity = await probe_identity.load(session, create=True)
-        targets = [target for target in build_targets([node], identity) if target["sni"] == sni]
+        targets = []
+        target_inbounds = {}
+        for target in build_targets([node], identity):
+            inbound_id = int(target["key"].split(":")[1])
+            if target["sni"] == sni and inbound_id in inbound_ids:
+                targets.append(target)
+                target_inbounds[target["key"]] = inbound_id
         if not targets:
             raise NodeError("у зонда нет подключения с новым SNI. Проверьте SNI в настройках хостов")
         answer = await client.check([
             {key: target[key] for key in ("key", "outbound", "host", "port", "sni")}
             for target in targets
         ])
-        return any(classify(item) == "ok" for item in answer.get("results") or [])
+        return {
+            target_inbounds[item["key"]] for item in answer.get("results") or []
+            if item.get("key") in target_inbounds and classify(item) == "ok"
+        }
 
     return works
 
