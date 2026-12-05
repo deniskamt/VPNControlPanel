@@ -66,7 +66,9 @@ def test_live_case_moves_port_and_hides_blocked_servers():
     todo = probe_fix.plan(nodes, merged, {}, now=NOW)
     assert todo.move_ports == [(2, [1, 2, 3, 4, 5])]
     assert sorted(todo.hide) == [6, 7]
-    assert todo.rotate_domains == [(6, "d.example"), (7, "d.example")]
+    assert todo.rotate_domains == [(node_id, "d.example") for node_id in range(1, 8)]
+    assert todo.domain_inbounds[1] == {2}
+    assert todo.domain_inbounds[6] == {1, 2}
     assert "ip:6" in todo.notes
 
 
@@ -99,23 +101,28 @@ def test_failed_server_is_hidden_before_domain_recovery():
     merged = results({1: (sni_cut("bad.example"), sni_cut("bad.example")), 2: (ok(), ok())})
     todo = probe_fix.plan(nodes, merged, {}, now=NOW)
     assert todo.rotate_domains == [(1, "bad.example")]
-    assert todo.hide == [1] and todo.recover_hidden == {1}
+    assert todo.hide == [1] and todo.domain_inbounds == {1: {1, 2}}
 
 
 def test_domain_kept_when_it_works_on_another_connection():
     nodes = [node(1)]
     merged = results({1: (ok("same.example"), sni_cut("same.example"))})
+    todo = probe_fix.plan(nodes, merged, {}, now=NOW)
+    assert todo.rotate_domains == [(1, "same.example")]
+    assert todo.domain_inbounds == {1: {2}}
+    merged["1:2:1"] = ok("same.example")
     assert probe_fix.plan(nodes, merged, {}, now=NOW).rotate_domains == []
 
 
-def test_manual_return_prevents_hiding_and_automatic_domain_changes():
+def test_manual_return_prevents_hiding_while_domain_checks_continue():
     nodes = [node(1), node(2, hidden=True), node(3), node(4)]
     nodes[0].probe_keep_visible = True
     merged = results({1: (sni_cut(), sni_cut()), 2: (port_cut(), port_cut()),
                       3: (ok(), ok()), 4: (ok(), ok())})
     todo = probe_fix.plan(nodes, merged, {}, now=NOW)
     assert todo.hide == []
-    assert todo.rotate_domains == [(2, "d.example")]
+    assert todo.rotate_domains == [(1, "d.example"), (2, "d.example")]
+    assert todo.domain_inbounds == {1: {1, 2}, 2: {1, 2}}
 
 
 def test_disconnected_server_is_not_touched():
@@ -129,8 +136,9 @@ def test_too_many_blocked_means_probe_problem():
     nodes = [node(i) for i in range(1, 4)]
     merged = results({1: (port_cut(), port_cut()), 2: (port_cut(), port_cut()), 3: (ok(), ok())})
     todo = probe_fix.plan(nodes, merged, {}, now=NOW)
-    assert todo.hide == [] and todo.rotate_domains == []
-    assert "Автоподбор" in todo.notes["hide:too-many"]
+    assert todo.hide == []
+    assert todo.rotate_domains == [(1, "d.example"), (2, "d.example")]
+    assert "hide:too-many" in todo.notes
 
 
 def test_mass_outage_guard_counts_only_servers_eligible_for_hiding():
@@ -144,13 +152,14 @@ def test_mass_outage_guard_counts_only_servers_eligible_for_hiding():
     # Из шести недоступных только два можно временно скрыть.
     todo = probe_fix.plan(nodes, results(statuses), {}, now=NOW)
     assert todo.hide == [5, 6]
-    assert todo.rotate_domains == [(5, "d.example"), (6, "d.example")]
+    assert todo.rotate_domains == [(node_id, "d.example") for node_id in range(1, 7)]
     assert "hide:too-many" not in todo.notes
 
     # Если большинство серверов с автоскрытием недоступно, защита работает.
     statuses[7] = failed
     todo = probe_fix.plan(nodes, results(statuses), {}, now=NOW)
-    assert todo.hide == [] and todo.rotate_domains == []
+    assert todo.hide == []
+    assert len(todo.rotate_domains) == 7
     assert "(3 из 4)" in todo.notes["hide:too-many"]
 
 
@@ -424,20 +433,20 @@ def test_search_keeps_trying_until_tunnel_works(monkeypatch):
     n, vision, xhttp = _rotation_setup(monkeypatch, ["c1.example", "c2.example", "c3.example", "c4.example"])
     seen = []
 
-    async def works(node_obj, candidate):
+    async def works(node_obj, candidate, inbound_ids):
         domain = probe_fix.masking.domain_for(vision.settings, node_obj.id)
         seen.append(domain)
-        return domain == "c3.example"
+        return inbound_ids if candidate == "c3.example" else set()
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
     n.probe_hidden = True
-    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], recover_hidden={1})
+    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], domain_inbounds={1: {1, 2}})
     done, _ = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=works))
     assert not n.probe_hidden
     assert seen == ["c1.example", "c2.example", "c3.example"]       # дальше не пошёл
     assert probe_fix.masking.domain_for(vision.settings, 1) == "c3.example"
     assert probe_fix.masking.domain_for(xhttp.settings, 1) == "c3.example"
-    assert "подобран рабочий домен c3.example" in done[0] and "попыток: 3" in done[0]
+    assert "→ c3.example" in done[0] and "попыток: 3" in done[0]
     bad = probe.fixes["nodes"]["1"]["bad_domains"]
     assert {"bad.example", "c1.example", "c2.example"} <= set(bad) and "c3.example" not in bad
 
@@ -452,12 +461,12 @@ def test_search_gives_up_and_restores_old_domain(monkeypatch):
     original = dict(other.settings)
     calls = []
 
-    async def never(node_obj, candidate):
+    async def never(node_obj, candidate, inbound_ids):
         calls.append(probe_fix.masking.domain_for(vision.settings, node_obj.id))
-        return candidate is None
+        return set()
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
-    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], recover_hidden={1})
+    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], domain_inbounds={1: {1, 2}})
     done, fresh = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=never))
     assert done == [] and not todo.config_changed
     # Перепробовал оба и вернул прежний (последний вызов — заливка прежнего конфига).
@@ -515,16 +524,59 @@ def test_search_reports_unconfirmed_config_restore(monkeypatch):
     n, vision, _ = _rotation_setup(monkeypatch, ["candidate.example"])
     n.probe_hidden = True
 
-    async def unreachable(_node, sni):
-        if sni is None:
-            return False
+    async def unreachable(_node, sni, inbound_ids):
         raise probe_fix.NodeError("агент сервера не применил конфигурацию")
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
-    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], recover_hidden={1})
+    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], domain_inbounds={1: {1, 2}})
     asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=unreachable))
     result = probe.fixes["domain_results"]["1"]["text"]
     assert "агент сервера не применил конфигурацию" in result
     assert "применение на сервере не подтверждено" in result
     assert probe_fix.masking.domain_for(vision.settings, 1) == "bad.example"
     assert n.probe_hidden
+
+
+
+def test_pinned_server_rotates_only_failed_connection(monkeypatch):
+    import asyncio
+
+    n, vision, xhttp = _rotation_setup(monkeypatch, ["working.example"])
+    n.probe_keep_visible = True
+    merged = results({1: (ok("bad.example"), sni_cut("bad.example"))})
+    todo = probe_fix.plan([n], merged, {}, now=NOW)
+    assert todo.hide == []
+    assert not probe_fix.plan([n], merged, {}, now=NOW, auto_domain=False).rotate_domains
+
+    async def works(node_obj, domain, inbound_ids):
+        assert inbound_ids == {2}
+        assert probe_fix.masking.domain_for(vision.settings, node_obj.id) == "bad.example"
+        assert probe_fix.masking.domain_for(xhttp.settings, node_obj.id) == domain
+        return inbound_ids
+
+    probe = SimpleNamespace(fixes={}, auto_hide=True)
+    done, _ = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=works))
+    assert done and n.probe_keep_visible and not n.probe_hidden
+    assert probe_fix.masking.domain_for(xhttp.settings, 1) == "working.example"
+
+
+def test_partial_recovery_only_saves_verified_inbounds(monkeypatch):
+    import asyncio
+
+    n, vision, xhttp = _rotation_setup(monkeypatch, ["first.example", "second.example"])
+    n.probe_keep_visible = True
+    todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], domain_inbounds={1: {1, 2}})
+    calls = []
+
+    async def works(node_obj, domain, inbound_ids):
+        calls.append((domain, inbound_ids))
+        return {1} if domain == "first.example" else set()
+
+    probe = SimpleNamespace(fixes={}, auto_hide=True)
+    done, _ = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=works))
+    assert calls == [("first.example", {1, 2}), ("second.example", {2}), (None, set())]
+    assert probe_fix.masking.domain_for(vision.settings, 1) == "first.example"
+    assert probe_fix.masking.domain_for(xhttp.settings, 1) == "bad.example"
+    assert done and not n.probe_hidden
+    result = probe.fixes["domain_results"]["1"]["text"]
+    assert vision.tag in result and xhttp.tag in result and "Восстановлен прежний домен" in result
