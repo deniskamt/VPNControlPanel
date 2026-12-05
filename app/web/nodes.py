@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.models.access import UserNodeAccess
 from app.models.admin import Admin
-from app.models.enums import NodeAccessMode, NodeStatus
+from app.models.enums import NodeAccessMode, NodeStatus, SecurityType
 from app.models.inbound import Inbound
 from app.models.node import Node
 from app.models.user import User
@@ -25,6 +25,7 @@ from app.services.agent_source import bundled_version, is_outdated, read_source
 from app.services.audit import log_action
 from app.services.flags import country_options
 from app.services.keys import generate_agent_token
+from app.services.links import _effective_security, reality_sni
 from app.services.node_client import NodeClient, NodeError
 from app.services.node_manager import load_users, poll_node, sync_node
 from app.services.xray_config import config_hash
@@ -141,12 +142,18 @@ async def _probe_panels(session: AsyncSession, nodes: List[Node]) -> List[Dict]:
 
     order = {node.id: index for index, node in enumerate(nodes)}
     hidden = {node.id for node in nodes if node.probe_hidden}
+    current_snis = {}
+    for node, inbound, host in probe_service.iter_connections(nodes):
+        if _effective_security(inbound, host) == SecurityType.reality:
+            key = f"{node.id}:{inbound.id}:{host.id if host else 0}"
+            current_snis[key] = reality_sni(inbound, node, host).split(",")[0].strip()
     latest = max(bundled_version(read_source()), probe_service.PROBE_AGENT_VERSION)
     panels = []
     for probe in (await session.execute(select(Probe).order_by(Probe.id))).scalars().all():
         rows = []
         for key, entry in (probe.results or {}).items():
             row = dict(entry, key=key)
+            row["current_sni"] = current_snis.get(key)
             row["checked"] = _parse_time(entry.get("checked_at"))
             row["last_ok"] = _parse_time(entry.get("last_ok_at"))
             row["domain"] = (probe.domains or {}).get(entry.get("sni") or "")

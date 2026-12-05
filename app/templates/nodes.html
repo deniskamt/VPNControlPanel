@@ -341,7 +341,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
       <thead>
         <tr>
           <th>Сервер и подключение</th>
-          <th>Маскировочный домен</th>
+          <th title="SNI в настройках подключения и SNI последней завершённой проверки">Маскировочный домен</th>
           <th title="Доходит ли TLS-рукопожатие до сервера под этим доменом">TLS до сервера</th>
           <th title="Поднимается ли подключение и открывается ли страница через него">Туннель</th>
           <th title="Скачивается ли ~1 МБ: так видно соединения, которые «замерзают» после первых килобайт">Загрузка</th>
@@ -368,7 +368,12 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
             {% endif %}
             {% endif %}
           </td>
-          <td class="mono">{{ row.sni or '—' }}</td>
+          <td class="mono">
+            {{ row.current_sni or row.sni or '—' }}
+            {% if row.current_sni and row.current_sni != row.sni %}
+            <div class="muted sub-line">Проверялся {{ row.sni or '—' }}</div>
+            {% endif %}
+          </td>
           <td>{{ check_cell(row.tls, 'tls') }}</td>
           <td>{{ check_cell(row.tunnel, 'tunnel') }}</td>
           <td>{% if row.tunnel and row.tunnel.ok %}{{ check_cell(row.download, 'download') }}{% else %}<span class="muted">—</span>{% endif %}</td>

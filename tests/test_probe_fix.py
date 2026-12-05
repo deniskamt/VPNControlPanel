@@ -129,7 +129,8 @@ def test_too_many_blocked_means_probe_problem():
     nodes = [node(i) for i in range(1, 4)]
     merged = results({1: (port_cut(), port_cut()), 2: (port_cut(), port_cut()), 3: (ok(), ok())})
     todo = probe_fix.plan(nodes, merged, {}, now=NOW)
-    assert todo.hide == [] and "hide:too-many" in todo.notes
+    assert todo.hide == [] and todo.rotate_domains == []
+    assert "Автоподбор" in todo.notes["hide:too-many"]
 
 
 def test_last_visible_server_is_never_hidden():

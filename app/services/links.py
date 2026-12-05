@@ -108,6 +108,15 @@ def _effective_security(inbound: Inbound, host: Optional[Host]) -> SecurityType:
     return inbound.security
 
 
+def reality_sni(inbound: Inbound, node: Node, host: Optional[Host]) -> str:
+    """Имя REALITY для этого сервера и строки подписки."""
+    return (
+        (host.sni if host and host.sni else None)
+        or masking.domain_for(inbound.settings, node.id)
+        or node.address
+    )
+
+
 def _security_params(
     inbound: Inbound, host: Optional[Host], node: Node, params: Dict[str, Any]
 ) -> None:
@@ -138,13 +147,7 @@ def _security_params(
 
     # reality
     params["security"] = "reality"
-    # Свой домен сервера, если задан, иначе общий у подключения.
-    sni = (
-        (host.sni if host and host.sni else None)
-        or masking.domain_for(opts, node.id)
-        or node.address
-    )
-    params["sni"] = sni
+    params["sni"] = reality_sni(inbound, node, host)
     if opts.get("publicKey"):
         params["pbk"] = opts["publicKey"]
     short_ids = opts.get("shortIds") or []

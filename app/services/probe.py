@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from loguru import logger
 from sqlalchemy import select
@@ -62,10 +62,8 @@ def _set_address(outbound: Dict[str, Any], address: str) -> None:
             server["address"] = address
 
 
-def build_targets(nodes: Sequence[Node], probe_user: User) -> List[Dict[str, Any]]:
-    """Что проверять: каждое включённое Xray-подключение каждого включённого
-    сервера — с теми же адресом, портом и SNI, что получает пользователь."""
-    targets: List[Dict[str, Any]] = []
+def iter_connections(nodes: Sequence[Node]) -> Iterator[Tuple[Node, Inbound, Optional[Host]]]:
+    """Включённые Xray-подключения и строки подписки для проверки."""
     for node in sorted(nodes, key=lambda item: (item.sort_order, item.id)):
         if not node.is_enabled:
             continue
@@ -77,9 +75,16 @@ def build_targets(nodes: Sequence[Node], probe_user: User) -> List[Dict[str, Any
                 if not host.is_disabled and host.node_id in (None, node.id)
             ] or [None]
             for host in hosts:
-                target = _target(node, inbound, host, probe_user)
-                if target:
-                    targets.append(target)
+                yield node, inbound, host
+
+
+def build_targets(nodes: Sequence[Node], probe_user: User) -> List[Dict[str, Any]]:
+    """Проверяем подключения с теми же адресом, портом и SNI, что в подписке."""
+    targets: List[Dict[str, Any]] = []
+    for node, inbound, host in iter_connections(nodes):
+        target = _target(node, inbound, host, probe_user)
+        if target:
+            targets.append(target)
     return targets
 
 
@@ -87,7 +92,6 @@ def _target(node: Node, inbound: Inbound, host: Optional[Host], probe_user: User
     outbound = client_config.build_outbound(probe_user, inbound, node, host)
     if outbound is None:
         return None
-    opts = inbound.settings or {}
     address = _first((host.address if host and host.address else None) or node.address)
     port = (host.port if host and host.port else None) or inbound.port
     _set_address(outbound, address)
@@ -96,13 +100,7 @@ def _target(node: Node, inbound: Inbound, host: Optional[Host], probe_user: User
     stream = outbound.get("streamSettings") or {}
     sni = ""
     if security == SecurityType.reality:
-        # Как в ссылке подписки: свой домен сервера, иначе общий.
-        sni = _first(
-            (host.sni if host and host.sni else None)
-            or masking.domain_for(opts, node.id)
-            or node.address
-        )
-        stream.setdefault("realitySettings", {})["serverName"] = sni
+        sni = _first((stream.get("realitySettings") or {}).get("serverName"))
     elif security == SecurityType.tls:
         sni = _first((stream.get("tlsSettings") or {}).get("serverName") or address)
 
@@ -405,6 +403,7 @@ async def _unreachable(session: AsyncSession, probe: Probe, error: str) -> None:
     misses = int(fixes.get("misses") or 0) + 1
     fixes["misses"] = misses
     probe.fixes = fixes
+    logger.warning(f"Зонд {probe.name}: проверка не завершилась ({misses} подряд): {error}")
     if misses >= UNREACHABLE_AFTER:
         probe.status, probe.message = "error", f"не отвечает {misses} проверки подряд: {error}"
     else:

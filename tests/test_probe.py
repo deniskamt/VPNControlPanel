@@ -6,7 +6,7 @@ from types import SimpleNamespace
 os.environ.setdefault("SUBSCRIPTION_SECRET", "test-secret")
 
 from app.models.enums import NetworkType, ProxyType, SecurityType, UserStatus  # noqa: E402
-from app.services import probe, probe_identity, stats_email  # noqa: E402
+from app.services import client_config, probe, probe_identity, stats_email  # noqa: E402
 from app.services.xray_config import build_node_config  # noqa: E402
 
 REALITY = {
@@ -70,6 +70,26 @@ def test_targets_use_each_servers_own_masking_domain():
     assert server["address"] == "nl1.example.com"
     assert server["users"][0]["id"] == PROBE_KEY["vless"]["id"]
     assert by_node["NL-1"]["host"] == "nl1.example.com" and by_node["NL-1"]["port"] == 443
+
+
+def test_json_subscription_uses_the_same_reality_domain_as_the_probe():
+    inbound = make_inbound(settings=dict(REALITY, nodeDomains={"2": "node.example.com"}))
+    first = make_node([inbound])
+    second = make_node([inbound], id=2)
+
+    for node, expected in ((first, "www.microsoft.com"), (second, "node.example.com")):
+        outbound = client_config.build_outbound(key(), inbound, node)
+        target = probe.build_targets([node], key())[0]
+        assert outbound["streamSettings"]["realitySettings"]["serverName"] == target["sni"] == expected
+
+    host = SimpleNamespace(
+        id=1, address=None, port=None, network=None, security=None,
+        sni="host.example.com", fingerprint=None, remark="Host", is_disabled=False, node_id=2,
+    )
+    inbound.hosts = [host]
+    outbound = client_config.build_outbound(key(), inbound, second, host)
+    target = probe.build_targets([second], key())[0]
+    assert outbound["streamSettings"]["realitySettings"]["serverName"] == target["sni"] == host.sni
 
 
 def test_disabled_servers_inbounds_and_hysteria_are_skipped():
@@ -202,7 +222,7 @@ def test_one_missed_run_is_not_an_error():
         async def commit(self):
             pass
 
-    p = SimpleNamespace(fixes={}, status="connected", message=None)
+    p = SimpleNamespace(name="Россия", fixes={}, status="connected", message=None)
     asyncio.run(probe._unreachable(Session(), p, "таймаут"))
     assert p.status == "connected" and "повторю" in p.message
     asyncio.run(probe._unreachable(Session(), p, "таймаут"))
