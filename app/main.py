@@ -1,11 +1,12 @@
 """Точка входа панели."""
 
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from sqlalchemy import func, select
@@ -21,6 +22,7 @@ from app.core.security import hash_password
 from app.models.admin import Admin
 from app.models.base import Base
 from app.services import users as user_service
+from app.services.agent_source import AGENT_PATH
 from app.services.worker import start_workers, stop_workers
 from app.web import auth, dashboard, inbounds, logs, masking, nodes, probes, subscription, users
 
@@ -127,8 +129,15 @@ async def healthz() -> JSONResponse:
 # них нет, а curl с сервера не сможет авторизоваться сессией панели.
 @app.get("/install/agent.py", include_in_schema=False)
 async def install_agent_source() -> FileResponse:
-    return FileResponse(
-        BASE_DIR.parent / "agent" / "agent.py", media_type="text/x-python"
+    return FileResponse(AGENT_PATH, media_type="text/x-python")
+
+
+@app.get("/install/agent.py.meta", include_in_schema=False)
+def install_agent_metadata() -> PlainTextResponse:
+    source = AGENT_PATH.read_bytes()
+    return PlainTextResponse(
+        f"{sha256(source).hexdigest()} {len(source)}\n",
+        headers={"Cache-Control": "no-store"},
     )
 
 

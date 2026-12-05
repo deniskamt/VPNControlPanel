@@ -151,6 +151,37 @@ if [[ -n "$HYSTERIA_ASSET" ]]; then
   fi
 fi
 
+download_agent_chunks() (
+  local url="$1" destination="$2" metadata expected size part offset end received status
+  metadata="$(curl -fsSL --connect-timeout 8 --max-time 12 "${url}.meta")" || return 1
+  if [[ ! "$metadata" =~ ^([a-f0-9]{64})[[:space:]]([1-9][0-9]*)$ ]]; then
+    echo "    Панель вернула неверный размер или контрольную сумму агента" >&2
+    return 1
+  fi
+  expected="${BASH_REMATCH[1]}"
+  size="${BASH_REMATCH[2]}"
+  part="$(mktemp "${destination}.part.XXXXXX")" || return 1
+  trap 'rm -f -- "$part"' EXIT
+  : > "$destination" || return 1
+  for ((offset = 0; offset < size; offset += 8192)); do
+    end=$((offset + 8191))
+    if (( end >= size )); then end=$((size - 1)); fi
+    status="$(curl -fsSL --connect-timeout 8 --max-time 15 --retry 1 --retry-max-time 20 \
+      -H 'Accept-Encoding: identity' --range "${offset}-${end}" \
+      --output "$part" --write-out '%{http_code}' "$url")" || return 1
+    received="$(wc -c < "$part")" || return 1
+    if [[ "$status" != 206 ]] || (( received != end - offset + 1 )); then
+      echo "    Сервер не отдал ожидаемый диапазон ${offset}–${end}" >&2
+      return 1
+    fi
+    cat "$part" >> "$destination" || return 1
+  done
+  if ! printf '%s  %s\n' "$expected" "$destination" | sha256sum --check --status; then
+    echo "    Контрольная сумма agent.py не совпала. Повторите установку после обновления панели." >&2
+    return 1
+  fi
+)
+
 echo "==> Ставим агента в $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 NEW_AGENT="$INSTALL_DIR/agent.py.new"
@@ -164,13 +195,13 @@ if [[ -n "$AGENT_SOURCE_FILE" ]]; then
 else
   AGENT_URL="${PANEL_URL%/}/install/agent.py"
   echo "    Скачиваем agent.py с панели"
-  if ! curl -fsSL --connect-timeout 8 --max-time 25 --retry 2 --retry-max-time 60 \
-      "$AGENT_URL" -o "$NEW_AGENT"; then
-    rm -f "$NEW_AGENT"
-    echo "Не удалось скачать agent.py. Проверьте доступ с этого сервера:" >&2
-    echo "  curl -fsS --connect-timeout 8 --max-time 25 -o /dev/null $AGENT_URL" >&2
-    echo "Если загрузка обрывается, перенесите полный agent.py на сервер и укажите AGENT_SOURCE_FILE." >&2
-    exit 1
+  if ! curl -fsSL --connect-timeout 8 --max-time 25 "$AGENT_URL" -o "$NEW_AGENT"; then
+    echo "    Повторяем скачивание частями по 8 КиБ"
+    if ! download_agent_chunks "$AGENT_URL" "$NEW_AGENT"; then
+      rm -f "$NEW_AGENT"
+      echo "Не удалось скачать agent.py с панели. Перенесите полный файл на сервер и укажите AGENT_SOURCE_FILE." >&2
+      exit 1
+    fi
   fi
 fi
 if ! grep -q "class XrayProcess" "$NEW_AGENT"; then
