@@ -133,6 +133,27 @@ def test_too_many_blocked_means_probe_problem():
     assert "Автоподбор" in todo.notes["hide:too-many"]
 
 
+def test_mass_outage_guard_counts_only_servers_eligible_for_hiding():
+    nodes = [node(i) for i in range(1, 9)]
+    for pinned in nodes[:4]:
+        pinned.probe_keep_visible = True
+    failed = (port_cut(), port_cut())
+    healthy = (ok(), ok())
+    statuses = {node_id: failed if node_id <= 6 else healthy for node_id in range(1, 9)}
+
+    # Из шести недоступных только два можно временно скрыть.
+    todo = probe_fix.plan(nodes, results(statuses), {}, now=NOW)
+    assert todo.hide == [5, 6]
+    assert todo.rotate_domains == [(5, "d.example"), (6, "d.example")]
+    assert "hide:too-many" not in todo.notes
+
+    # Если большинство серверов с автоскрытием недоступно, защита работает.
+    statuses[7] = failed
+    todo = probe_fix.plan(nodes, results(statuses), {}, now=NOW)
+    assert todo.hide == [] and todo.rotate_domains == []
+    assert "(3 из 4)" in todo.notes["hide:too-many"]
+
+
 def test_last_visible_server_is_never_hidden():
     nodes = [node(1), node(2, hidden=True), node(3, hidden=True), node(4)]
     merged = results({1: (port_cut(), port_cut()), 2: (port_cut(), port_cut()),
