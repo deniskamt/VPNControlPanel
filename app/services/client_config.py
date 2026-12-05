@@ -19,14 +19,14 @@ from app.models.inbound import Host, Inbound
 from app.models.node import Node
 from app.models.user import User
 from app.services import shadowsocks, xhttp
-from app.services.links import DEFAULT_REMARK, _effective_security, _remark
+from app.services.links import DEFAULT_REMARK, _effective_security, _remark, reality_sni
 
 # Локальные порты, которые клиент поднимает у себя.
 SOCKS_PORT = 10808
 HTTP_PORT = 10809
 
 
-def _stream_settings(inbound: Inbound, host: Optional[Host], address: str) -> Dict[str, Any]:
+def _stream_settings(inbound: Inbound, node: Node, host: Optional[Host], address: str) -> Dict[str, Any]:
     opts = inbound.settings or {}
     security = _effective_security(inbound, host)
     stream: Dict[str, Any] = {"network": inbound.network.value, "security": security.value}
@@ -55,9 +55,7 @@ def _stream_settings(inbound: Inbound, host: Optional[Host], address: str) -> Di
 
     if security == SecurityType.reality:
         stream["realitySettings"] = {
-            "serverName": (opts.get("serverNames") or [sni or address])[0]
-            if opts.get("serverNames")
-            else (sni or address),
+            "serverName": reality_sni(inbound, node, host).split(",")[0].strip(),
             "publicKey": opts.get("publicKey", ""),
             "shortId": (opts.get("shortIds") or [""])[0],
             "fingerprint": fingerprint,
@@ -118,7 +116,7 @@ def build_outbound(
                     {"address": address, "port": port, "password": creds.get("password", "")}
                 ]
             },
-            "streamSettings": _stream_settings(inbound, host, address),
+            "streamSettings": _stream_settings(inbound, node, host, address),
         }
 
     account: Dict[str, Any] = {"id": creds.get("id", "")}
@@ -136,7 +134,7 @@ def build_outbound(
         "tag": "proxy",
         "protocol": inbound.protocol.value,
         "settings": {"vnext": [{"address": address, "port": port, "users": [account]}]},
-        "streamSettings": _stream_settings(inbound, host, address),
+        "streamSettings": _stream_settings(inbound, node, host, address),
     }
 
 
