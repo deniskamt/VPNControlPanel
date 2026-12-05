@@ -207,28 +207,31 @@ def plan(
             result.unhide.append(node.id)
 
     if auto_hide and blocked:
-        if len(blocked) * 2 > len(enabled):
-            # Половина серверов «заблокирована» разом — скорее беда у самого
-            # зонда (его сеть, его провайдер). Прятать всё нельзя.
+        visible = {
+            node.id for node in enabled
+            if not getattr(node, "probe_hidden", False) or node.id in result.unhide
+        }
+        eligible = {
+            node.id for node in enabled
+            if node.id in visible and not getattr(node, "probe_keep_visible", False)
+        }
+        to_hide = [view.node_id for view in blocked if view.node_id in eligible]
+        if len(to_hide) * 2 > len(eligible):
+            # Считаем только серверы, которые действительно можно скрыть
+            # в этом прогоне: закреплённые и уже скрытые сюда не входят.
             result.notes["hide:too-many"] = (
-                f"из России недоступна большая часть серверов ({len(blocked)} из "
-                f"{len(enabled)}) — серверы оставлены в подписках: возможно, проблема у зонда"
+                f"из России недоступно большинство серверов с автоскрытием "
+                f"({len(to_hide)} из {len(eligible)}) — оставлены в подписках: "
+                "возможно, проблема у зонда"
             )
             if auto_domain:
                 result.notes["hide:too-many"] += ". Автоподбор домена запускается только для скрытых серверов"
         else:
-            visible = [
-                node for node in enabled
-                if not getattr(node, "probe_hidden", False) or node.id in result.unhide
-            ]
-            for view in blocked:
-                node = by_id[view.node_id]
-                if getattr(node, "probe_hidden", False) or getattr(node, "probe_keep_visible", False):
-                    continue
-                if len([n for n in visible if n.id != node.id]) < 1:
+            for node_id in to_hide:
+                if len(visible) <= 1:
                     break  # последний видимый сервер не прячем никогда
-                result.hide.append(node.id)
-                visible = [n for n in visible if n.id != node.id]
+                result.hide.append(node_id)
+                visible.remove(node_id)
 
     # --- Порт режут: перенести подключение на другой порт --------------------
     if auto_port:
