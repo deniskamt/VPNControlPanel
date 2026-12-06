@@ -12,6 +12,10 @@ class NodeError(Exception):
     """Нода недоступна или вернула ошибку."""
 
 
+class NodeUnauthorized(NodeError):
+    """Агент вернул HTTP 401."""
+
+
 class NodeClient:
     def __init__(self, node: Node, timeout: int | None = None) -> None:
         self.base_url = node.agent_base_url
@@ -64,7 +68,7 @@ class NodeClient:
             raise NodeError(self._explain(exc)) from exc
 
         if response.status_code == 401:
-            raise NodeError(
+            raise NodeUnauthorized(
                 "агент отверг токен. Токен в панели и AGENT_TOKEN в "
                 "/opt/vpn-agent/agent.env на сервере должны совпадать; "
                 "после правки — `systemctl restart vpn-agent`"
