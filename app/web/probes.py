@@ -1,16 +1,21 @@
 """Зонд — сервер в стране пользователей, который проверяет остальные серверы.
 
-Панель зонда живёт на странице «Серверы»; здесь только действия с ним.
+Страница «Проверка из России» и управление зондами.
 """
 
+from datetime import datetime
+from typing import Dict, List, Optional
+
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import web_admin
+from app.core.config import settings
 from app.core.database import get_session
 from app.models.admin import Admin
+from app.models.enums import SecurityType
 from app.models.node import Node
 from app.models.probe import Probe
 from app.services import probe as probe_service
@@ -19,14 +24,18 @@ from app.services.agent_source import bundled_version, read_source
 from app.services import bridge as bridge_service
 from app.services.audit import log_action
 from app.services.keys import generate_agent_token
+from app.services.links import _effective_security, reality_sni
 from app.services.node_client import NodeClient, NodeError, NodeUnauthorized
+from app.services.node_manager import load_nodes
 from app.services.worker import trigger_sync
+from app.web.templates import templates
 
 router = APIRouter(prefix="/probes")
 
 
-def _back() -> RedirectResponse:
-    return RedirectResponse("/nodes#probe", status_code=status.HTTP_303_SEE_OTHER)
+def _back(probe_id: Optional[int] = None) -> RedirectResponse:
+    target = "/probes" if probe_id is None else f"/probes#probe-{probe_id}"
+    return RedirectResponse(target, status_code=status.HTTP_303_SEE_OTHER)
 
 
 async def _get(session: AsyncSession, probe_id: int) -> Probe:
@@ -41,6 +50,88 @@ def _clean_address(value: str) -> str:
     if not address or " " in address:
         raise HTTPException(422, "Укажите адрес зонда: IP или домен")
     return address
+
+
+@router.get("", response_class=HTMLResponse)
+async def list_probes(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    admin: Admin = Depends(web_admin),
+):
+    nodes = await load_nodes(session, only_enabled=False)
+    return templates.TemplateResponse(
+        request,
+        "probes.html",
+        {
+            "admin": admin,
+            "page": "probes",
+            "panel_url": settings.PANEL_URL,
+            "probe_interval": settings.PROBE_INTERVAL,
+            "probes": await _probe_panels(session, nodes),
+            "hidden_nodes": [node for node in nodes if node.probe_hidden],
+            "pinned_nodes": [node for node in nodes if node.probe_keep_visible],
+            "bridges": [node for node in nodes if node.bridge],
+            "upstreams": [node.name for node in bridge_service.upstream_nodes(nodes)],
+        },
+    )
+
+
+def _parse_time(value: Optional[str]) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+async def _probe_panels(session: AsyncSession, nodes: List[Node]) -> List[Dict]:
+    """Зонды и их последние результаты — для панели «Проверка из России»."""
+    order = {node.id: index for index, node in enumerate(nodes)}
+    hidden = {node.id for node in nodes if node.probe_hidden}
+    current_snis = {}
+    for node, inbound, host in probe_service.iter_connections(nodes):
+        if _effective_security(inbound, host) == SecurityType.reality:
+            key = f"{node.id}:{inbound.id}:{host.id if host else 0}"
+            current_snis[key] = reality_sni(inbound, node, host).split(",")[0].strip()
+    latest = max(bundled_version(), probe_service.PROBE_AGENT_VERSION)
+    panels = []
+    for probe in (await session.execute(select(Probe).order_by(Probe.id))).scalars().all():
+        rows = []
+        for key, entry in (probe.results or {}).items():
+            row = dict(entry, key=key)
+            row["current_sni"] = current_snis.get(key)
+            row["checked"] = _parse_time(entry.get("checked_at"))
+            row["last_ok"] = _parse_time(entry.get("last_ok_at"))
+            row["domain"] = (probe.domains or {}).get(entry.get("sni") or "")
+            row["hidden"] = entry.get("node_id") in hidden
+            rows.append(row)
+        rows.sort(key=lambda row: (order.get(row.get("node_id"), 10**6), row["key"]))
+        fixes = probe.fixes or {}
+        outcomes = sorted(
+            (fixes.get("domain_results") or {}).values(),
+            key=lambda item: item.get("at") or "", reverse=True,
+        )
+        outcome_texts = [item["text"] for item in outcomes]
+        panels.append({
+            "probe": probe,
+            "rows": rows,
+            "summary": probe_service.summary(probe),
+            "running": probe.id in probe_service.running,
+            "healing": probe.id in probe_service.healing,
+            "outdated": bool(probe.last_seen_at) and (probe.agent_version or 0) < latest,
+            "log": [
+                dict(item, at=_parse_time(item.get("at")))
+                for item in fixes.get("log", [])[:10]
+            ],
+            "open": [
+                text for text in fixes.get("open", [])
+                if not any(text in outcome for outcome in outcome_texts)
+            ],
+            "domain_results": [dict(item, at=_parse_time(item.get("at"))) for item in outcomes],
+            "bridge": next(
+                (n for n in nodes if n.bridge and n.agent_token == probe.agent_token), None
+            ),
+        })
+    return panels
 
 
 @router.post("/create")
@@ -103,14 +194,14 @@ async def update_probe(
                 "из /opt/vpn-agent/agent.env на сервере зонда."
             )
             await session.commit()
-            return _back()
+            return _back(probe_id)
         except NodeError:
             probe.message = (
                 "Токен не сохранён: не удалось проверить агента. "
                 "Проверьте адрес, порт и настройку HTTPS."
             )
             await session.commit()
-            return _back()
+            return _back(probe_id)
         probe.agent_token = token
         probe.status = "connecting"
         probe.message = "Агент принял токен"
@@ -125,7 +216,7 @@ async def update_probe(
     await session.commit()
     if token and probe.is_enabled:
         probe_service.run_in_background(probe_id)
-    return _back()
+    return _back(probe_id)
 
 
 @router.post("/{probe_id}/run")
@@ -136,7 +227,7 @@ async def run_probe(
 ):
     probe = await _get(session, probe_id)
     probe_service.run_in_background(probe.id)
-    return _back()
+    return _back(probe_id)
 
 
 @router.post("/{probe_id}/toggle")
@@ -154,7 +245,7 @@ async def toggle_probe(
     await session.commit()
     # Без включённого зонда его ключ уходит с серверов, и наоборот.
     trigger_sync()
-    return _back()
+    return _back(probe_id)
 
 
 @router.post("/{probe_id}/delete")
@@ -192,7 +283,7 @@ async def update_probe_agent(
     await log_action(session, action="probe.update_agent", actor=admin.username,
                      target=probe.name, target_type="probe", message=probe.message)
     await session.commit()
-    return _back()
+    return _back(probe_id)
 
 
 async def _unhide_all(session: AsyncSession) -> None:
@@ -220,7 +311,7 @@ async def autofix_probe(
     await log_action(session, action="probe.autofix", actor=admin.username, target=probe.name,
                      target_type="probe", message=", ".join(flags) or "всё выключено")
     await session.commit()
-    return _back()
+    return _back(probe_id)
 
 
 @router.post("/unhide/{node_id}")
@@ -264,7 +355,7 @@ async def create_bridge(
         select(Node).where(Node.bridge.is_(True), Node.agent_token == probe.agent_token)
     )).scalars().first()
     if existing is not None:
-        return _back()
+        return _back(probe_id)
     try:
         domain = await bridge_service.pick_russian_domain(probe)
     except bridge_service.BridgeError as exc:
@@ -296,7 +387,7 @@ async def create_bridge(
     await session.refresh(node)
     trigger_sync()
     await sync_node(session, node, users=await load_users(session), force=True)
-    return _back()
+    return _back(probe_id)
 
 
 @router.post("/{probe_id}/find-domain/{node_id}")
@@ -314,4 +405,4 @@ async def find_domain(
     await log_action(session, action="probe.find_domain", actor=admin.username,
                      target=node.name, target_type="node", message="подбор рабочего домена", commit=True)
     probe_service.find_domain_in_background(probe.id, node.id)
-    return _back()
+    return _back(probe_id)

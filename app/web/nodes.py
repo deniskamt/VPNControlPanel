@@ -3,7 +3,6 @@
 import asyncio
 import json
 import re
-from datetime import datetime
 from typing import Dict, List, Optional
 from urllib.parse import urlencode
 
@@ -17,7 +16,7 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.models.access import UserNodeAccess
 from app.models.admin import Admin
-from app.models.enums import NodeAccessMode, NodeStatus, SecurityType
+from app.models.enums import NodeAccessMode, NodeStatus
 from app.models.inbound import Inbound
 from app.models.node import Node
 from app.models.user import User
@@ -25,7 +24,6 @@ from app.services.agent_source import bundled_version, is_outdated, read_source
 from app.services.audit import log_action
 from app.services.flags import country_options
 from app.services.keys import generate_agent_token
-from app.services.links import _effective_security, reality_sni
 from app.services.node_client import NodeClient, NodeError
 from app.services.node_manager import load_users, poll_node, sync_node
 from app.services.xray_config import config_hash
@@ -83,7 +81,6 @@ async def list_nodes(
     node_users = await presence.users_by_node(session)
     day = await node_stats.day_stats(session)
     granted = await _granted_users(session)
-    probes = await _probe_panels(session, nodes)
     return templates.TemplateResponse(
         request,
         "nodes.html",
@@ -112,8 +109,6 @@ async def list_nodes(
                 for node_id, rows in node_users.items()
             },
             "granted": granted,
-            "probes": probes,
-            "probe_interval": settings.PROBE_INTERVAL,
             # После сохранения доступа возвращаемся с раскрытой панелью
             # этого сервера и списком логинов, которых не нашли.
             "open_row": request.query_params.get("open", ""),
@@ -123,71 +118,6 @@ async def list_nodes(
             "NodeAccessMode": NodeAccessMode,
         },
     )
-
-
-def _parse_time(value: Optional[str]) -> Optional[datetime]:
-    try:
-        return datetime.fromisoformat(value) if value else None
-    except ValueError:
-        return None
-
-
-async def _probe_panels(session: AsyncSession, nodes: List[Node]) -> List[Dict]:
-    """Зонды и их последние результаты — для панели «Проверка из России»."""
-    from app.models.probe import Probe
-    from app.services import probe as probe_service
-
-    from app.services.agent_source import bundled_version, read_source
-    from app.services import bridge as bridge_service
-
-    order = {node.id: index for index, node in enumerate(nodes)}
-    hidden = {node.id for node in nodes if node.probe_hidden}
-    current_snis = {}
-    for node, inbound, host in probe_service.iter_connections(nodes):
-        if _effective_security(inbound, host) == SecurityType.reality:
-            key = f"{node.id}:{inbound.id}:{host.id if host else 0}"
-            current_snis[key] = reality_sni(inbound, node, host).split(",")[0].strip()
-    latest = max(bundled_version(read_source()), probe_service.PROBE_AGENT_VERSION)
-    panels = []
-    for probe in (await session.execute(select(Probe).order_by(Probe.id))).scalars().all():
-        rows = []
-        for key, entry in (probe.results or {}).items():
-            row = dict(entry, key=key)
-            row["current_sni"] = current_snis.get(key)
-            row["checked"] = _parse_time(entry.get("checked_at"))
-            row["last_ok"] = _parse_time(entry.get("last_ok_at"))
-            row["domain"] = (probe.domains or {}).get(entry.get("sni") or "")
-            row["hidden"] = entry.get("node_id") in hidden
-            rows.append(row)
-        rows.sort(key=lambda row: (order.get(row.get("node_id"), 10**6), row["key"]))
-        panels.append({
-            "probe": probe,
-            "rows": rows,
-            "summary": probe_service.summary(probe),
-            "running": probe.id in probe_service.running,
-            "healing": probe.id in probe_service.healing,
-            "outdated": bool(probe.last_seen_at) and (probe.agent_version or 0) < latest,
-            "log": [
-                dict(item, at=_parse_time(item.get("at")))
-                for item in (probe.fixes or {}).get("log", [])[:10]
-            ],
-            "hidden": [node for node in nodes if node.probe_hidden],
-            "pinned": [node for node in nodes if node.probe_keep_visible],
-            "open": (probe.fixes or {}).get("open", []),
-            "domain_results": [
-                dict(item, at=_parse_time(item.get("at")))
-                for item in sorted(
-                    (probe.fixes or {}).get("domain_results", {}).values(),
-                    key=lambda item: item.get("at") or "", reverse=True,
-                )
-            ],
-            "bridge": next(
-                (n for n in nodes if n.bridge and n.agent_token == probe.agent_token), None
-            ),
-            "upstreams": [n.name for n in bridge_service.upstream_nodes(nodes)],
-            "bridges": [n for n in nodes if n.bridge],
-        })
-    return panels
 
 
 async def _granted_users(session: AsyncSession) -> Dict[int, List[User]]:
