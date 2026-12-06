@@ -19,7 +19,7 @@ from app.services.agent_source import bundled_version, read_source
 from app.services import bridge as bridge_service
 from app.services.audit import log_action
 from app.services.keys import generate_agent_token
-from app.services.node_client import NodeClient, NodeError
+from app.services.node_client import NodeClient, NodeError, NodeUnauthorized
 from app.services.worker import trigger_sync
 
 router = APIRouter(prefix="/probes")
@@ -82,18 +82,49 @@ async def update_probe(
     agent_port: int = Form(default=8443),
     agent_tls: bool = Form(default=False),
     agent_insecure: bool = Form(default=True),
+    agent_token: str = Form(default="", max_length=128),
     session: AsyncSession = Depends(get_session),
     admin: Admin = Depends(web_admin),
 ):
     probe = await _get(session, probe_id)
+    address = _clean_address(address)
+    agent_port = agent_port or 8443
+    token = agent_token.strip()
+    if token:
+        candidate = Probe(
+            address=address, agent_port=agent_port, agent_tls=agent_tls,
+            agent_insecure=agent_insecure, agent_token=token,
+        )
+        try:
+            await NodeClient(candidate).health()
+        except NodeUnauthorized:
+            probe.message = (
+                "Токен не сохранён: агент отклонил его. Возьмите AGENT_TOKEN "
+                "из /opt/vpn-agent/agent.env на сервере зонда."
+            )
+            await session.commit()
+            return _back()
+        except NodeError:
+            probe.message = (
+                "Токен не сохранён: не удалось проверить агента. "
+                "Проверьте адрес, порт и настройку HTTPS."
+            )
+            await session.commit()
+            return _back()
+        probe.agent_token = token
+        probe.status = "connecting"
+        probe.message = "Агент принял токен"
+        probe.fixes = {**(probe.fixes or {}), "misses": 0}
     probe.name = name.strip() or probe.name
-    probe.address = _clean_address(address)
-    probe.agent_port = agent_port or 8443
+    probe.address = address
+    probe.agent_port = agent_port
     probe.agent_tls = agent_tls
     probe.agent_insecure = agent_insecure
     await log_action(session, action="probe.update", actor=admin.username,
                      target=probe.name, target_type="probe")
     await session.commit()
+    if token and probe.is_enabled:
+        probe_service.run_in_background(probe_id)
     return _back()
 
 

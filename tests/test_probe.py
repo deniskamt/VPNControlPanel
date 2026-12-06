@@ -328,3 +328,65 @@ def test_probe_recovers_token_from_registered_agent_at_the_same_endpoint():
                 asyncio.run(probe._agent_health(Session(), item, client))
             assert item.agent_token == client.token == "probe-only"
         assert client.attempted == ["probe-only", "registered"]
+
+
+def test_probe_edit_validates_agent_token_before_saving(monkeypatch):
+    import asyncio
+
+    from app.models.probe import Probe
+    from app.services.node_client import NodeUnauthorized
+    from app.web import probes
+
+    checks = []
+    scheduled = []
+
+    class Client:
+        def __init__(self, candidate):
+            self.candidate = candidate
+
+        async def health(self):
+            checks.append(self.candidate.agent_base_url)
+            if self.candidate.agent_token != "verified-token":
+                raise NodeUnauthorized("invalid token")
+            return {"agent_version": 10}
+
+    class Session:
+        def __init__(self):
+            self.item = Probe(
+                name="Россия", address="old.example", agent_port=8443, agent_token="previous-token",
+                status="error", is_enabled=True, fixes={"misses": 64, "log": [{"text": "past"}]},
+            )
+            self.commits = []
+
+        async def get(self, model, item_id):
+            assert model is Probe and item_id == 1
+            return self.item
+
+        async def commit(self):
+            self.commits.append((self.item.agent_token, self.item.address))
+
+    async def audit(*args, **kwargs):
+        assert "verified-token" not in repr(kwargs)
+
+    monkeypatch.setattr(probes, "NodeClient", Client)
+    monkeypatch.setattr(probes, "log_action", audit)
+    monkeypatch.setattr(probes.probe_service, "run_in_background", scheduled.append)
+
+    for supplied, expected, checked, endpoint in [
+        ("wrong-token", "previous-token", True, "old.example"),
+        (" verified-token ", "verified-token", True, "new.example"),
+        ("", "previous-token", False, "new.example"),
+    ]:
+        session = Session()
+        checks.clear()
+        scheduled.clear()
+        response = asyncio.run(probes.update_probe(
+            1, "Россия", "new.example", 8444, True, False, supplied, session,
+            SimpleNamespace(username="admin"),
+        ))
+        assert response.status_code == 303
+        assert session.commits == [(expected, endpoint)]
+        assert checks == (["https://new.example:8444"] if checked else [])
+        assert scheduled == ([1] if expected == "verified-token" else [])
+        assert session.item.fixes["misses"] == (0 if scheduled else 64)
+        assert session.item.fixes["log"] == [{"text": "past"}]
