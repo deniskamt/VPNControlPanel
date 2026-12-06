@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import ProxyType, SecurityType
@@ -31,7 +31,7 @@ from app.models.probe import Probe
 from app.models.user import User
 from app.services import client_config, masking, notifier, probe_fix, probe_identity
 from app.services.links import _effective_security
-from app.services.node_client import NodeClient, NodeError
+from app.services.node_client import NodeClient, NodeError, NodeUnauthorized
 
 # Агент, который умеет /check.
 PROBE_AGENT_VERSION = 8
@@ -232,17 +232,52 @@ async def run(session: AsyncSession, probe: Probe) -> None:
             running.discard(probe.id)
 
 
+async def _agent_health(
+    session: AsyncSession, probe: Probe, client: NodeClient,
+) -> Dict[str, Any]:
+    try:
+        return await client.health()
+    except NodeUnauthorized as rejected:
+        # Нода и зонд могут использовать один и тот же экземпляр агента.
+        host = func.coalesce(func.nullif(Node.agent_host, ""), Node.address)
+        tokens = (await session.scalars(
+            select(Node.agent_token).where(
+                func.lower(host) == probe.address.lower(),
+                Node.agent_port == probe.agent_port,
+                Node.agent_tls == probe.agent_tls,
+                Node.agent_token != probe.agent_token,
+                Node.agent_token != "",
+            ).distinct().limit(2)
+        )).all()
+        if len(tokens) != 1:
+            raise
+
+        previous = client.token
+        client.token = tokens[0]
+        try:
+            health = await client.health()
+        except NodeError as exc:
+            client.token = previous
+            raise rejected from exc
+        probe.agent_token = client.token
+        logger.info(f"Зонд {probe.name}: использован токен существующего сервера на том же адресе")
+        return health
+
+
 async def _run(session: AsyncSession, probe: Probe, load_nodes) -> None:
     # Связь «Европа — Россия» бывает рваной: таймаут побольше, а ошибкой
     # считаем только два прогона подряд без ответа (см. _unreachable).
     client = NodeClient(probe, timeout=PROBE_TIMEOUT)
     try:
-        health = await client.health()
+        health = await _agent_health(session, probe, client)
+    except NodeUnauthorized as exc:
+        await _unreachable(session, probe, str(exc))
+        return
     except NodeError:
         # Агент мог как раз перезапускаться (обновление) — это пара секунд.
         await asyncio.sleep(HEALTH_RETRY_DELAY)
         try:
-            health = await client.health()
+            health = await _agent_health(session, probe, client)
         except NodeError as exc:
             await _unreachable(session, probe, str(exc))
             return

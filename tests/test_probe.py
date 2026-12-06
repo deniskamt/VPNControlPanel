@@ -271,3 +271,60 @@ def test_domain_tester_validates_only_selected_inbounds(monkeypatch):
     tester = probe.domain_tester(Session(), Agent())
     assert asyncio.run(tester(server, "www.microsoft.com", {1})) == set()
     assert commits == [True]
+
+
+def test_probe_recovers_token_from_registered_agent_at_the_same_endpoint():
+    import asyncio
+    import sqlite3
+
+    from sqlalchemy.dialects import sqlite
+    from app.services.node_client import NodeUnauthorized
+
+    class Session:
+        async def scalars(self, statement):
+            query = str(statement.compile(
+                dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}
+            ))
+            with sqlite3.connect(":memory:") as database:
+                database.execute(
+                    "CREATE TABLE nodes (address, agent_host, agent_port, agent_tls, agent_token)"
+                )
+                database.executemany("INSERT INTO nodes VALUES (?, ?, ?, ?, ?)", [
+                    ("public.example", "Agent.Example", 8443, False, "registered"),
+                    ("agent.example", "other-agent.example", 8443, False, "other-host"),
+                    ("agent.example", None, 443, False, "other-port"),
+                    ("agent.example", None, 8443, True, "other-scheme"),
+                ])
+                rows = database.execute(query).fetchall()
+            return SimpleNamespace(all=lambda: [row[0] for row in rows])
+
+    class Agent:
+        token = "probe-only"
+
+        def __init__(self, expected_token):
+            self.expected_token = expected_token
+            self.attempted = []
+
+        async def health(self):
+            self.attempted.append(self.token)
+            if self.token != self.expected_token:
+                raise NodeUnauthorized("invalid token")
+            return {"agent_version": 10}
+
+    for accepted in (True, False):
+        item = SimpleNamespace(
+            name="Россия", address="agent.example", agent_port=8443,
+            agent_tls=False, agent_token="probe-only",
+        )
+        client = Agent("registered" if accepted else "unknown")
+        if accepted:
+            result = asyncio.run(probe._agent_health(Session(), item, client))
+            assert result == {"agent_version": 10}
+            assert item.agent_token == client.token == "registered"
+        else:
+            import pytest
+
+            with pytest.raises(NodeUnauthorized):
+                asyncio.run(probe._agent_health(Session(), item, client))
+            assert item.agent_token == client.token == "probe-only"
+        assert client.attempted == ["probe-only", "registered"]
