@@ -198,7 +198,7 @@
   <div class="body row-detail-block" id="probe-install-{{ probe.id }}" {% if probe.last_seen_at %}hidden{% endif %}>
     <p class="muted" style="margin-top:0">
       Выполните на российском сервере <b>{{ probe.address }}</b> под root — токен уже подставлен.
-      Это тот же агент, что на серверах; пользователей он обслуживать не будет.
+      Если этот сервер уже работает в подписке, внесите его действующий токен в «Изменить».
     </p>
     <div class="code-block">
       <div class="code" id="probe-cmd-{{ probe.id }}">curl -fsSL {{ panel_url }}/install/install_agent.sh -o install_agent.sh
@@ -218,6 +218,11 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
         <div><label>Название</label><input type="text" name="name" value="{{ probe.name }}" required></div>
         <div><label>Адрес</label><input type="text" name="address" value="{{ probe.address }}" required></div>
         <div><label>Порт агента</label><input type="number" name="agent_port" value="{{ probe.agent_port }}" required></div>
+        <div>
+          <label for="probe-token-{{ probe.id }}">Токен действующего агента</label>
+          <input id="probe-token-{{ probe.id }}" type="password" name="agent_token"
+                 autocomplete="new-password" maxlength="128" placeholder="Из agent.env">
+        </div>
       </div>
       <div class="checks" style="margin-top:10px">
         <label><input type="checkbox" name="agent_tls" {% if probe.agent_tls %}checked{% endif %}> агент по HTTPS</label>
