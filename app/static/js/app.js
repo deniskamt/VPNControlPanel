@@ -4,6 +4,11 @@
 (function () {
   "use strict";
 
+  if (window.location.pathname === "/nodes" && window.location.hash === "#probe") {
+    window.location.replace("/probes");
+    return;
+  }
+
   // Блок с data-refresh="/url" сам перезапрашивает свой HTML.
   document.querySelectorAll("[data-refresh]").forEach(function (node) {
     var url = node.getAttribute("data-refresh");

@@ -117,7 +117,7 @@ async def collect(session: AsyncSession) -> List[Issue]:
             issues.append(Issue(
                 "warn", f"Зонд «{probe.name}» не отвечает",
                 (probe.message or "")[:200] + " Пока он молчит, блокировки никто не заметит.",
-                "/nodes#probe", "К зонду",
+                f"/probes#probe-{probe.id}", "К зонду",
             ))
             continue
         broken = [e for e in (probe.results or {}).values()
@@ -129,7 +129,7 @@ async def collect(session: AsyncSession) -> List[Issue]:
                 f"Из «{probe.name}» не работает: {len(broken)} подключ.",
                 f"{first.get('node')} · {first.get('inbound')}: {first.get('reason') or ''}"[:220]
                 + " Обычно помогает смена маскировочного домена этого сервера.",
-                "/nodes#probe", "Результаты проверки",
+                f"/probes#probe-{probe.id}", "Результаты проверки",
             ))
 
     # --- Подключения ---------------------------------------------------------

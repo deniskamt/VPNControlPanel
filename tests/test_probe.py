@@ -390,3 +390,52 @@ def test_probe_edit_validates_agent_token_before_saving(monkeypatch):
         assert scheduled == ([1] if expected == "verified-token" else [])
         assert session.item.fixes["misses"] == (0 if scheduled else 64)
         assert session.item.fixes["log"] == [{"text": "past"}]
+
+
+def test_probe_page_shows_shared_controls_once_for_multiple_probes(monkeypatch):
+    import asyncio
+
+    from starlette.requests import Request
+
+    from app.models.enums import NodeStatus
+    from app.models.probe import Probe
+    from app.web import probes
+
+    outcome = "Helsinki: восстановлен прежний домен"
+    fixtures = [
+        Probe(
+            id=probe_id, name=name, address=address, agent_port=8443,
+            is_enabled=True, status="connected", agent_token=f"test-token-{probe_id}",
+            results={}, domains={},
+            fixes={"open": [outcome, "Нужна проверка порта"], "domain_results": {
+                "1": {"at": "2026-12-05T12:00:00", "text": outcome},
+            }} if probe_id == 1 else {},
+        )
+        for probe_id, name, address in [(1, "Россия", "first.example"), (2, "Резерв", "second.example")]
+    ]
+    pinned = make_node([], id=10, name="Закреплённый сервер", bridge=False,
+                       probe_hidden=False, probe_keep_visible=True)
+    bridge = make_node([], id=20, name="Мост", bridge=True, agent_token="test-token-1",
+                       probe_hidden=False, probe_keep_visible=False, status=NodeStatus.connected)
+
+    async def load_nodes(_session, *, only_enabled):
+        assert only_enabled is False
+        return [pinned, bridge]
+
+    class Session:
+        async def execute(self, _statement):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: fixtures))
+
+    monkeypatch.setattr(probes, "load_nodes", load_nodes)
+    monkeypatch.setattr(probes, "bundled_version", lambda: 10)
+    request = Request({"type": "http", "method": "GET", "path": "/probes", "headers": []})
+    response = asyncio.run(probes.list_probes(request, Session(), SimpleNamespace(username="admin")))
+    html = response.body.decode()
+
+    assert response.status_code == 200
+    assert 'href="/probes"' in html and 'class="active"' in html
+    assert html.count('id="probe-1"') == html.count('id="probe-2"') == 1
+    assert html.count('action="/probes/unhide/10"') == 1
+    assert html.count("Мосты через Россию") == 1
+    assert html.count(outcome) == 1 and "Нужна проверка порта" in html
+    assert probes._back(2).headers["location"] == "/probes#probe-2"
