@@ -298,18 +298,25 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
     <div class="who" style="margin-top:6px">
       {{ flag(br.country) }} {{ br.name }} <span class="mono muted">{{ br.address }}</span>
       {% if not br.is_enabled %}<span class="badge mute">выключен</span>
-      {% elif br.status.value == 'connected' %}<span class="badge ok">работает</span>
+      {% elif br.status.value == 'connected' %}<span class="badge ok">Xray запущен</span>
       {% elif br.status.value == 'error' %}<span class="badge err">ошибка</span>
       {% else %}<span class="badge warn">подключается</span>{% endif %}
     </div>
     {% if br.message and br.status.value == 'error' %}<div class="node-error" style="margin-top:6px">{{ br.message }}</div>{% endif %}
+    {% if shared_bridge_agents.get(br.id) %}
+    <div class="node-error" style="margin-top:6px">
+      Этот агент также используется серверами {{ shared_bridge_agents[br.id] | join(', ') }}.
+      Две записи могут по очереди применять разные конфиги Xray.
+    </div>
+    {% endif %}
     {% endfor %}
     <p class="muted" style="margin:8px 0 0">
-      Люди подключаются к мосту в России, а дальше трафик сам уходит через самый быстрый
-      рабочий иностранный сервер: сейчас выбор из {{ upstreams | length }}
-      ({{ upstreams | join(', ') or 'нет ни одного' }}). Мост проверяет их раз в минуту
-      и переключается сам. Серверы, убранные из подписок, в выбор не попадают.
-      Сделать мостом другой российский сервер — «Ещё» → «Сделать мостом» в списке серверов.
+      {% if upstreams %}
+      Кандидаты на выход: {{ upstreams | join(', ') }}. Xray выбирает выход
+      по задержке до контрольного URL. Статус выше показывает, запущен ли Xray.
+      {% else %}
+      Нет серверов, доступных для выбора в качестве выхода.
+      {% endif %}
     </p>
   </div>
 </div>
