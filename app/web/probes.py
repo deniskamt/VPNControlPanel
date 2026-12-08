@@ -97,6 +97,8 @@ async def _probe_panels(session: AsyncSession, nodes: List[Node]) -> List[Dict]:
     """Зонды и их последние результаты — для панели «Проверка из России»."""
     order = {node.id: index for index, node in enumerate(nodes)}
     hidden = {node.id for node in nodes if node.probe_hidden}
+    bridges = {node.id: node for node in nodes if node.bridge}
+    upstream_ids = {node.id for node in bridge_service.upstream_nodes(nodes)}
     current_snis = {}
     for node, inbound, host in probe_service.iter_connections(nodes):
         if _effective_security(inbound, host) == SecurityType.reality:
@@ -106,8 +108,17 @@ async def _probe_panels(session: AsyncSession, nodes: List[Node]) -> List[Dict]:
     panels = []
     for probe in (await session.execute(select(Probe).order_by(Probe.id))).scalars().all():
         rows = []
-        for key, entry in (probe.results or {}).items():
+        entries = probe.results or {}
+        exit_checks = [entry for entry in entries.values() if entry.get("node_id") in upstream_ids]
+        exit_summary = (sum(entry.get("state") == "ok" for entry in exit_checks), len(exit_checks))
+        for key, entry in entries.items():
             row = dict(entry, key=key)
+            bridge = bridges.get(entry.get("node_id"))
+            row["bridge"] = bridge is not None
+            if bridge is not None and row["state"] != "ok":
+                row["reason"] = probe_service.reason(row)
+                if bridge_service.agent_endpoint(bridge) == (probe.address.lower(), probe.agent_port):
+                    row["exit_summary"] = exit_summary
             row["current_sni"] = current_snis.get(key)
             row["checked"] = _parse_time(entry.get("checked_at"))
             row["last_ok"] = _parse_time(entry.get("last_ok_at"))
@@ -412,6 +423,11 @@ async def find_domain(
     node = await session.get(Node, node_id)
     if node is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
+    if node.bridge:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Для моста используйте «Подобрать маскировку моста» в разделе «Серверы».",
+        )
     await log_action(session, action="probe.find_domain", actor=admin.username,
                      target=node.name, target_type="node", message="подбор рабочего домена", commit=True)
     probe_service.find_domain_in_background(probe.id, node.id)

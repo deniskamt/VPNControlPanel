@@ -456,3 +456,36 @@ def test_bridge_upstreams_exclude_russian_servers_and_shared_agents():
 
     assert bridge.upstream_nodes(nodes) == [foreign]
     assert [item["tag"] for item in bridge.upstream_outbounds(nodes, key())] == ["up-4-1-0"]
+
+
+def test_probe_attributes_exit_checks_only_to_a_bridge_on_the_same_agent(monkeypatch):
+    import asyncio
+
+    from app.models.probe import Probe
+    from app.web import probes
+
+    bridge = make_node([], id=10, bridge=True, agent_host="shared.example", agent_token="one", probe_hidden=False)
+    foreign = make_node([], id=20, bridge=False, probe_hidden=False)
+    results = {
+        "10:1:0": {"node_id": 10, "state": "fail", "tls": {"ok": True},
+                   "tunnel": {"ok": False}, "reason": "generic historic message"},
+        "20:1:0": {"node_id": 20, "state": "ok"},
+        "20:2:0": {"node_id": 20, "state": "fail"},
+    }
+    sources = [
+        Probe(id=1, address="shared.example", agent_port=8443, agent_token="one",
+              results=results, fixes={}, domains={}),
+        Probe(id=2, address="other.example", agent_port=8443, agent_token="two",
+              results=results, fixes={}, domains={}),
+    ]
+
+    class Session:
+        async def execute(self, _statement):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: sources))
+
+    monkeypatch.setattr(probes, "bundled_version", lambda: 10)
+    first, second = asyncio.run(probes._probe_panels(Session(), [bridge, foreign]))
+    assert first["rows"][0]["exit_summary"] == (1, 2)
+    assert "TLS до моста" in first["rows"][0]["reason"]
+    assert "exit_summary" not in second["rows"][0]
+    assert "exit_summary" not in first["rows"][1]
