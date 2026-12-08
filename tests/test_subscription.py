@@ -129,3 +129,25 @@ def test_apply_order_keeps_default_rows_of_one_server_together():
     subscription_view.apply_order(rows)
 
     assert node.sort_order == 0
+
+
+def test_subscription_authority_round_trips_ipv6_and_reserved_password():
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit, unquote
+
+    from app.models.enums import NetworkType, ProxyType, SecurityType
+    from app.services.links import build_link
+
+    password = "ab#c/d?e%40@"
+    user = SimpleNamespace(username="user", proxy_settings=lambda proto: {
+        "password": password, "id": "test-id"})
+    for address, expected in [("2001:db8::1", "2001:db8::1"), ("[::1]", "::1"),
+                              ("192.0.2.1", "192.0.2.1"), ("node.example", "node.example")]:
+        for protocol in (ProxyType.trojan, ProxyType.vless, ProxyType.shadowsocks, ProxyType.hysteria2):
+            inbound = SimpleNamespace(port=443, settings={}, network=NetworkType.tcp, tag="test",
+                                      protocol=protocol, security=SecurityType.none)
+            node = SimpleNamespace(address=address)
+            parts = urlsplit(build_link(user, inbound, node, remark="test"))
+            assert (parts.hostname, parts.port) == (expected, 443)
+            if protocol == ProxyType.trojan:
+                assert unquote(parts.username) == password

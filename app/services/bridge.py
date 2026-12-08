@@ -94,6 +94,52 @@ def upstream_outbounds(nodes: Sequence[Any], key: Optional[User]) -> List[Dict[s
     return outbounds
 
 
+def measured_exit(previous, current, eligible, incumbent):
+    """Два полных замера на том же маршруте. Малые колебания не меняют выход."""
+    scores = {}
+    for key in eligible:
+        old, new = previous.get(key, {}), current.get(key, {})
+        if any(old.get(field) != new.get(field) for field in ("address", "sni", "transport")):
+            continue
+        rates = []
+        for entry in (old, new):
+            down = entry.get("download") or {}
+            if entry.get("state") == "ok" and down.get("ok") and down.get("ms", 0) and down.get("bytes", 0):
+                rates.append(down["bytes"] / down["ms"])
+        if len(rates) == 2:
+            scores[key] = min(rates)
+    if not scores:
+        return None
+    fastest = max(sorted(scores), key=scores.get)
+    if incumbent in scores and scores[fastest] < scores[incumbent] * 1.25:
+        return incumbent
+    return fastest
+
+
+def prefer_exit(config, key):
+    """Основной выход проверяется observatory, запасной использует весь пул."""
+    tag = UPSTREAM_PREFIX + key.replace(":", "-")
+    outbound = next((o for o in config["outbounds"] if o["tag"] == tag), None)
+    if outbound is None:
+        return
+    outbound["tag"] = "up-preferred"
+    config["outbounds"].append({
+        "protocol": "loopback", "tag": "retry-pool",
+        "settings": {"inboundTag": "retry-upstream"},
+    })
+    routing = config["routing"]
+    routing["balancers"].append({
+        "tag": "PREFERRED", "selector": ["up-preferred"], "fallbackTag": "retry-pool",
+        "strategy": {"type": "leastPing"},
+    })
+    for rule in routing["rules"]:
+        if rule.get("balancerTag") == BALANCER_TAG:
+            rule["balancerTag"] = "PREFERRED"
+    routing["rules"].append({
+        "type": "field", "inboundTag": ["retry-upstream"], "balancerTag": BALANCER_TAG,
+    })
+
+
 def apply(config: Dict[str, Any], node: Any, upstreams: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Перестроить конфиг сервера в мост: трафик людей — в балансировщик."""
     user_tags = [

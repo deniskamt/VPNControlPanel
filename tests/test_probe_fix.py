@@ -24,7 +24,7 @@ XHTTP = inbound(2, "VLESS-REALITY-XHTTP", 443)
 
 
 def node(node_id, hidden=False, status=NodeStatus.connected):
-    return SimpleNamespace(id=node_id, name=f"N{node_id}", is_enabled=True, probe_hidden=hidden,
+    return SimpleNamespace(id=node_id, name=f"N{node_id}", is_enabled=True, probe_hidden=hidden, bridge=False,
                            status=status, inbounds=[VISION, XHTTP], agent_port=8443,
                            address=f"10.0.0.{node_id}")
 
@@ -435,14 +435,15 @@ def test_search_keeps_trying_until_tunnel_works(monkeypatch):
 
     async def works(node_obj, candidate, inbound_ids):
         domain = probe_fix.masking.domain_for(vision.settings, node_obj.id)
-        seen.append(domain)
+        assert domain == "bad.example"
+        seen.append(candidate)
         return inbound_ids if candidate == "c3.example" else set()
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
     n.probe_hidden = True
     todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], domain_inbounds={1: {1, 2}})
     done, _ = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=works))
-    assert not n.probe_hidden
+    assert n.probe_hidden  # Видимость вернёт проверка рабочего порта.
     assert seen == ["c1.example", "c2.example", "c3.example"]       # дальше не пошёл
     assert probe_fix.masking.domain_for(vision.settings, 1) == "c3.example"
     assert probe_fix.masking.domain_for(xhttp.settings, 1) == "c3.example"
@@ -451,7 +452,7 @@ def test_search_keeps_trying_until_tunnel_works(monkeypatch):
     assert {"bad.example", "c1.example", "c2.example"} <= set(bad) and "c3.example" not in bad
 
 
-def test_search_gives_up_and_restores_old_domain(monkeypatch):
+def test_failed_previews_leave_live_domains_untouched(monkeypatch):
     import asyncio
 
     candidates = [f"c{i}.example" for i in range(1, 8)]
@@ -462,23 +463,23 @@ def test_search_gives_up_and_restores_old_domain(monkeypatch):
     calls = []
 
     async def never(node_obj, candidate, inbound_ids):
-        calls.append(probe_fix.masking.domain_for(vision.settings, node_obj.id))
+        assert probe_fix.masking.domain_for(vision.settings, node_obj.id) == "bad.example"
+        calls.append(candidate)
         return set()
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
     todo = probe_fix.Plan(rotate_domains=[(1, "bad.example")], domain_inbounds={1: {1, 2}})
     done, fresh = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=never))
     assert done == [] and not todo.config_changed
-    # Перепробовал оба и вернул прежний (последний вызов — заливка прежнего конфига).
-    assert calls == candidates[:5] + ["bad.example"]
+    assert calls == candidates[:5]
     assert probe_fix.masking.domain_for(vision.settings, 1) == "bad.example"
     assert other.settings == original
     assert n.probe_hidden
-    assert any("Восстановлен прежний домен" in text for text in fresh)
+    assert any("Рабочая конфигурация этих подключений сохранена" in text for text in fresh)
 
-    assert "Восстановлен прежний домен" in probe.fixes["domain_results"]["1"]["text"]
+    assert "Рабочая конфигурация этих подключений сохранена" in probe.fixes["domain_results"]["1"]["text"]
     asyncio.run(probe_fix.apply(object(), probe, [n], probe_fix.Plan(), now=NOW))
-    assert "Восстановлен прежний домен" in probe.fixes["domain_results"]["1"]["text"]
+    assert "Рабочая конфигурация этих подключений сохранена" in probe.fixes["domain_results"]["1"]["text"]
 
 
 def test_domain_selection_checks_later_batches(monkeypatch):
@@ -518,7 +519,7 @@ def test_domain_selection_checks_later_batches(monkeypatch):
     assert agent.batches == [candidates[:10], candidates[10:20]]
 
 
-def test_search_reports_unconfirmed_config_restore(monkeypatch):
+def test_search_reports_preview_failure_without_touching_live_domain(monkeypatch):
     import asyncio
 
     n, vision, _ = _rotation_setup(monkeypatch, ["candidate.example"])
@@ -532,7 +533,7 @@ def test_search_reports_unconfirmed_config_restore(monkeypatch):
     asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=unreachable))
     result = probe.fixes["domain_results"]["1"]["text"]
     assert "агент сервера не применил конфигурацию" in result
-    assert "применение на сервере не подтверждено" in result
+    assert "Рабочая конфигурация этих подключений сохранена" in result
     assert probe_fix.masking.domain_for(vision.settings, 1) == "bad.example"
     assert n.probe_hidden
 
@@ -551,7 +552,7 @@ def test_pinned_server_rotates_only_failed_connection(monkeypatch):
     async def works(node_obj, domain, inbound_ids):
         assert inbound_ids == {2}
         assert probe_fix.masking.domain_for(vision.settings, node_obj.id) == "bad.example"
-        assert probe_fix.masking.domain_for(xhttp.settings, node_obj.id) == domain
+        assert probe_fix.masking.domain_for(xhttp.settings, node_obj.id) == "bad.example"
         return inbound_ids
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
@@ -574,9 +575,35 @@ def test_partial_recovery_only_saves_verified_inbounds(monkeypatch):
 
     probe = SimpleNamespace(fixes={}, auto_hide=True)
     done, _ = asyncio.run(probe_fix.apply(object(), probe, [n], todo, now=NOW, try_domain=works))
-    assert calls == [("first.example", {1, 2}), ("second.example", {2}), (None, set())]
+    assert calls == [("first.example", {1, 2}), ("second.example", {2})]
     assert probe_fix.masking.domain_for(vision.settings, 1) == "first.example"
     assert probe_fix.masking.domain_for(xhttp.settings, 1) == "bad.example"
     assert done and not n.probe_hidden
     result = probe.fixes["domain_results"]["1"]["text"]
-    assert vision.tag in result and xhttp.tag in result and "Восстановлен прежний домен" in result
+    assert vision.tag in result and xhttp.tag in result and "Рабочая конфигурация этих подключений сохранена" in result
+
+
+def test_production_validation_rolls_back_only_the_trial(monkeypatch):
+    import asyncio
+
+    server, inbound, _ = _rotation_setup(monkeypatch, [])
+    class Session:
+        async def refresh(self, *args, **kwargs):
+            pass
+
+        async def commit(self):
+            pass
+
+    for current, state, expected in [
+        ("trial.example", "fail", "bad.example"),
+        ("trial.example", "ok", "trial.example"),
+        ("admin.example", "fail", "admin.example"),
+    ]:
+        probe_fix._set_node_domain(inbound, 1, current)
+        probe = SimpleNamespace(fixes={"pending_domains": {
+            "1:1": {"domain": "trial.example", "previous": "bad.example"},
+        }})
+        rows = {"1:1:0": {"sni": "trial.example", "state": state}}
+        asyncio.run(probe_fix.confirm_domains(Session(), probe, [server], rows))
+        assert probe_fix.masking.domain_for(inbound.settings, 1) == expected
+        assert not probe.fixes["pending_domains"]

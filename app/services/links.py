@@ -7,10 +7,11 @@
 """
 
 import json
-from base64 import b64encode
+from base64 import b64encode, urlsafe_b64encode
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode
 
+from app.services.uri import uri_host
 from app.models.enums import NetworkType, ProxyType, SecurityType
 from app.models.inbound import Host, Inbound
 from app.models.node import Node
@@ -202,7 +203,8 @@ def build_link(
         userinfo = shadowsocks.link_userinfo(
             creds.get("password", ""), method, opts.get("password")
         )
-        return f"ss://{_b64(userinfo).rstrip('=')}@{address}:{port}#{quote(remark)}"
+        encoded = urlsafe_b64encode(userinfo.encode()).decode().rstrip("=")
+        return f"ss://{encoded}@{uri_host(address)}:{port}#{quote(remark)}"
 
     if inbound.protocol == ProxyType.vmess:
         payload = {
@@ -241,11 +243,11 @@ def build_link(
         secret = creds.get("id", "")
         scheme = "vless"
     else:  # trojan
-        secret = creds.get("password", "")
+        secret = quote(creds.get("password", ""), safe="")
         scheme = "trojan"
 
     query = urlencode({k: v for k, v in params.items() if v not in (None, "")})
-    return f"{scheme}://{secret}@{address}:{port}?{query}#{quote(remark)}"
+    return f"{scheme}://{secret}@{uri_host(address)}:{port}?{query}#{quote(remark)}"
 
 
 def row_sort_key(node: Node, inbound: Inbound, host: Optional[Host]):
