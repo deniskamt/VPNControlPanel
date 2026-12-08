@@ -113,6 +113,7 @@ def _target(node: Node, inbound: Inbound, host: Optional[Host], probe_user: User
         "sni": sni,
         "label": {
             "node_id": node.id,
+            "bridge": bool(getattr(node, "bridge", False)),
             "node": node.name,
             "country": node.country,
             "inbound": inbound.tag,
@@ -153,6 +154,8 @@ def reason(entry: Dict[str, Any]) -> str:
                     "подключение не слушает этот порт, закрыт файрвол или сервер лежит")
         return f"не проходит даже TLS до сервера: {tls.get('error') or 'нет ответа'}"
     if tls.get("ok"):
+        if entry.get("bridge"):
+            return "TLS до моста проходит, но запрос через мост не завершился"
         return ("TLS проходит, но туннель не поднимается: сервер не принял ключ проверки "
                 "(обновите агента и дождитесь синхронизации) или соединение режут после "
                 "рукопожатия")
@@ -511,7 +514,7 @@ def find_domain_in_background(probe_id: int, node_id: int) -> None:
                     probe = await session.get(Probe, probe_id)
                     nodes = await load_nodes(session)
                     node = next((n for n in nodes if n.id == node_id), None)
-                    if probe is None or node is None:
+                    if probe is None or node is None or node.bridge:
                         return
                     sni = next((
                         masking.domain_for(inbound.settings, node.id)

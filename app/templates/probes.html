@@ -215,7 +215,16 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
             {% if row.state != 'ok' %}
             <div class="probe-reason">{{ row.reason }}</div>
             <div class="muted sub-line">{% if row.last_ok %}работало {{ row.last_ok | ago }}{% else %}ни разу не работало{% endif %}</div>
-            {% if row.security == 'reality' and row.node_id not in shown.ids and probe.is_enabled %}
+            {% if row.exit_summary is defined %}
+            <div class="muted sub-line">
+              {% if row.exit_summary[1] %}
+              С этого моста прошли проверку {{ row.exit_summary[0] }} из {{ row.exit_summary[1] }} подключений к серверам-кандидатам.
+              {% else %}
+              В последнем прогоне нет результатов по серверам-кандидатам с этого моста.
+              {% endif %}
+            </div>
+            {% endif %}
+            {% if not row.bridge and row.security == 'reality' and row.node_id not in shown.ids and probe.is_enabled %}
             {% set shown.ids = shown.ids + [row.node_id] %}
             <form class="inline" method="post" action="/probes/{{ probe.id }}/find-domain/{{ row.node_id }}"
                   data-confirm="Проверить до пяти доменов для {{ row.node }}? Каждый вариант ставится на сервер и проверяется подключением — до нескольких минут, подключения на нём будут коротко прерываться.">
