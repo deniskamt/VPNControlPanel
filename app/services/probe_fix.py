@@ -77,6 +77,7 @@ class Plan:
     notes: Dict[str, str] = field(default_factory=dict)            # ключ → текст
     # Выставляет apply: поменялся конфиг серверов (порт или домен).
     config_changed: bool = False
+    pending_domains: Dict[str, dict] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -467,8 +468,7 @@ async def apply(
 ) -> Tuple[List[str], List[str]]:
     """Выполнить план. Возвращает (что сделано, о чём сообщить впервые).
 
-    try_domain(node, sni, inbound_ids) применяет конфигурацию и возвращает
-    идентификаторы рабочих подключений. При sni=None только применяет конфигурацию."""
+    try_domain проверяет кандидата отдельно от рабочего Xray."""
     now = now or datetime.utcnow()
     history: Dict[str, Any] = {key: (dict(value) if isinstance(value, dict) else value)
                                for key, value in (probe.fixes or {}).items()}
@@ -535,9 +535,13 @@ async def apply(
         done.append(f"{inbound.tag}: порт {old} → {port} (порт {old} режут из России). "
                     "Ссылки у людей обновятся вместе с подпиской")
 
+    if session is not None and todo.rotate_domains:
+        await session.commit()  # Освободить блокировки автоскрытия до сетевых проверок.
     domain_results = dict(history.get("domain_results") or {})
     for node_id, sni in todo.rotate_domains:
         node = by_id[node_id]
+        if any(key.startswith(f"{node_id}:") for key in history.get("pending_domains", {})):
+            continue
         state = dict(history["nodes"].get(str(node_id)) or {})
         bad = list(dict.fromkeys((state.get("bad_domains") or []) + [sni]))[-50:]
         if try_domain is not None:
@@ -562,12 +566,11 @@ async def apply(
             history["nodes"][str(node_id)] = state
             if text:
                 done.append(text)
-                if node_id in todo.domain_inbounds and node.probe_hidden:
-                    node.probe_hidden = False
-                    todo.notes.pop(f"ip:{node_id}", None)
-                    todo.notes.pop(f"cut:{node_id}", None)
-                    todo.notes.pop(f"dead:{node_id}", None)
-                    done.append(f"{node.name}: возвращён в подписки после успешной проверки")
+            if session is not None:
+                # Настройка и данные для отката сохраняются одной транзакцией.
+                history["pending_domains"] = {**(history.get("pending_domains") or {}), **todo.pending_domains}
+                probe.fixes = dict(history)
+                await session.commit()
             continue
         domain = await _pick_domain(client, node, nodes, set(bad))
         state["bad_domains"] = bad
@@ -604,9 +607,49 @@ async def apply(
         str(node_id): domain_results[str(node_id)]
         for node_id in by_id if str(node_id) in domain_results
     }
+    history["pending_domains"] = {**(history.get("pending_domains") or {}), **todo.pending_domains}
     history["open"] = list(todo.notes.values())
     probe.fixes = history
     return done, fresh
+
+
+async def confirm_domains(session, probe, nodes, merged):
+    """После временного порта проверить обычный. При неудаче вернуть прежний SNI."""
+    history = dict(probe.fixes or {})
+    pending = dict(history.get("pending_domains") or {})
+    if not pending:
+        return set()
+    changed = set()
+    by_id = {node.id: node for node in nodes}
+    for key, trial in list(pending.items()):
+        node_id, inbound_id = map(int, key.split(":"))
+        node = by_id.get(node_id)
+        inbound = next((i for i in node.inbounds if i.id == inbound_id), None) if node else None
+        if not inbound or not node.is_enabled or node.bridge or not inbound.is_enabled:
+            pending.pop(key)
+            continue
+        await session.refresh(inbound, ["settings"], with_for_update=True)
+        if masking.node_domains(inbound.settings).get(str(node_id)) != trial["domain"]:
+            pending.pop(key)
+            continue
+        rows = [entry for row_key, entry in merged.items()
+                if row_key.startswith(key + ":") and entry.get("sni") == trial["domain"]]
+        if not rows or any((row.get("tunnel") or {}).get("error") == "зонд не вернул результат" for row in rows):
+            continue
+        pending.pop(key)
+        if all(entry["state"] == "ok" for entry in rows):
+            continue
+        _set_node_domain(inbound, node_id, trial["previous"])
+        state = dict((history.get("nodes") or {}).get(str(node_id)) or {})
+        state["bad_domains"] = list(dict.fromkeys((state.get("bad_domains") or []) + [trial["domain"]]))[-50:]
+        history["nodes"] = {**(history.get("nodes") or {}), str(node_id): state}
+        _log(history, f"{node.name} ({inbound.tag}): рабочий порт не прошёл проверку, "
+                      "возвращена предыдущая настройка домена", datetime.utcnow())
+        changed.add(node_id)
+    history["pending_domains"] = pending
+    probe.fixes = history
+    await session.commit()
+    return changed
 
 
 async def _search_domain(
@@ -614,7 +657,7 @@ async def _search_domain(
 ) -> Optional[str]:
     """Проверить кандидатов из России и сохранить их только у рабочих подключений."""
     selected = todo.domain_inbounds.get(node.id)
-    if selected is not None and session is not None:
+    if session is not None:
         await session.refresh(node, ["is_enabled"])
         if not node.is_enabled:
             return None
@@ -628,6 +671,7 @@ async def _search_domain(
     if not inbounds:
         return None
 
+    original_snis = {i.id: masking.domain_for(i.settings, node.id) for i in inbounds}
     originals = {
         inbound.id: masking.node_domains(inbound.settings).get(str(node.id))
         for inbound in inbounds
@@ -643,17 +687,15 @@ async def _search_domain(
         )
         return None
     pending = {inbound.id: inbound for inbound in inbounds}
-    verified = []
+    verified = {}
     tried: List[str] = []
     check_error = None
     for domain in candidates:
-        if selected is not None and session is not None:
+        if session is not None:
             await session.refresh(node, ["is_enabled"])
             if not node.is_enabled:
                 check_error = "сервер отключён во время проверки"
                 break
-        for inbound in pending.values():
-            _set_node_domain(inbound, node.id, domain)
         tried.append(domain)
         logger.info(f"Зонд: {node.name} — пробую домен {domain} ({len(tried)}/{len(candidates)})")
         try:
@@ -663,32 +705,44 @@ async def _search_domain(
             check_error = str(exc) if isinstance(exc, NodeError) else "ошибка проверки подключения"
             break
         for inbound_id in sorted(pending.keys() & working):
-            verified.append(f"{pending.pop(inbound_id).tag} → {domain}")
+            verified[inbound_id] = (pending.pop(inbound_id), domain)
         if not working:
             bad.append(domain)
         if not pending or (working and selected is None):
             break
 
     if pending and tried:
-        for inbound_id, inbound in pending.items():
-            _set_node_domain(inbound, node.id, originals[inbound_id])
-        try:
-            await try_domain(node, None, set())
-            restoration = "Восстановлен прежний домен"
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Зонд: восстановление домена {node.name} не подтверждено: {exc}")
-            restoration = "Прежний домен сохранён в панели, применение на сервере не подтверждено"
         outcome = (
             f"проверка прервана — {check_error}" if check_error else
             "ни один домен не заработал из России"
         )
         names = ", ".join(inbound.tag for inbound in pending.values())
-        todo.notes[note_key] = f"{node.name} ({names}): {outcome} ({', '.join(tried)}). {restoration}"
+        todo.notes[note_key] = f"{node.name} ({names}): {outcome} ({', '.join(tried)}). Рабочая конфигурация этих подключений сохранена"
 
     if verified:
-        todo.config_changed = True
-        return (f"{node.name}: подобран рабочий домен для {', '.join(verified)} "
-                f"(попыток: {len(tried)}) — проверено подключением из России")
+        # Проверки могли занять минуты. Сохраняем результат только если узел
+        # и настройка подключения за это время не были изменены оператором.
+        applied = []
+        if session is not None:
+            await session.refresh(node, ["is_enabled", "bridge", "inbounds"], with_for_update=True)
+            if not node.is_enabled or node.bridge:
+                return None
+        for inbound_id, (inbound, domain) in sorted(verified.items()):
+            if session is not None:
+                await session.refresh(inbound, ["settings", "is_enabled", "security"], with_for_update=True)
+            if (inbound not in node.inbounds or not inbound.is_enabled
+                    or inbound.security != SecurityType.reality
+                    or masking.node_domains(inbound.settings).get(str(node.id)) != originals[inbound_id]
+                    or masking.domain_for(inbound.settings, node.id) != original_snis[inbound_id]):
+                continue
+            _set_node_domain(inbound, node.id, domain)
+            todo.pending_domains[f"{node.id}:{inbound_id}"] = {"domain": domain, "previous": originals[inbound_id]}
+            applied.append(f"{inbound.tag} → {domain}")
+        if applied:
+            todo.config_changed = True
+            return (f"{node.name}: подобран домен для {', '.join(applied)} "
+                    f"(попыток: {len(tried)}) — проверен на временном порту. "
+                    "Рабочий порт проверит следующий прогон")
     return None
 
 

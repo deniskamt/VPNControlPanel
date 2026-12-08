@@ -37,7 +37,7 @@ def inbound(inbound_id, tag, port, **extra):
 def node(node_id, inbounds, **extra):
     data = dict(id=node_id, name=f"N{node_id}", address=f"n{node_id}.example.com", country="DE",
                 inbounds=inbounds, is_enabled=True, sort_order=node_id, bridge=False,
-                probe_hidden=False)
+                probe_hidden=False, agent_host=None, agent_port=8443)
     data.update(extra)
     return SimpleNamespace(**data)
 
@@ -115,3 +115,29 @@ def test_real_xray_accepts_bridge_config(tmp_path):
     result = subprocess.run([XRAY, "run", "-test", "-config", str(path)],
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_throughput_choice_requires_two_downloads_and_keeps_failover():
+    def samples(speeds):
+        return {key: {"state": "ok", "download": {"ok": True, "bytes": speed * 1000, "ms": 100}}
+                for key, speed in speeds.items()}
+
+    first, second = "1:1:0", "2:1:0"
+    old = samples({first: 100, second: 200})
+    new = samples({first: 110, second: 180})
+    assert bridge.measured_exit({}, new, new, None) is None
+    assert bridge.measured_exit(old, new, new, first) == second
+    assert bridge.measured_exit(old, samples({first: 102, second: 115}), new, first) == first
+    assert bridge.measured_exit(old, new, {first}, second) == first
+    foreign, _ = setup()
+    config = bridge_config(bridge.upstream_outbounds(foreign, probe_identity.as_user(KEY)))
+    bridge.prefer_exit(config, second)
+    balancers = {b["tag"]: b for b in config["routing"]["balancers"]}
+    assert balancers["PREFERRED"]["fallbackTag"] == "retry-pool"
+    assert balancers[bridge.BALANCER_TAG]["selector"] == ["up-"]
+    rules = config["routing"]["rules"]
+    assert rules[-1]["balancerTag"] == bridge.BALANCER_TAG
+    assert rules[-1]["inboundTag"] == ["retry-upstream"]
+    assert rules[-2]["balancerTag"] == "PREFERRED"
+    out = next(o for o in config["outbounds"] if o["tag"] == "up-preferred")
+    assert out["settings"]["vnext"][0]["address"] == "n2.example.com"

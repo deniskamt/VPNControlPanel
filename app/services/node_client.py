@@ -166,6 +166,13 @@ class NodeClient:
             ),
         )
 
+    async def start_preview(self, tag: str, domain: str) -> Dict[str, Any]:
+        return await self._request("POST", "/domain-preview", json={"tag": tag, "domain": domain},
+                                   missing_hint="Обновите агент проверяемого сервера до версии 11")
+
+    async def stop_preview(self, lease: str) -> None:
+        await self._request("POST", "/domain-preview/stop", json={"lease": lease})
+
     async def check(self, targets: list) -> Dict[str, Any]:
         """Зонд: подключиться через каждый сервер как пользователь."""
         return await self._request(

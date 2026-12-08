@@ -21,6 +21,7 @@ import secrets
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote, urlencode, urlparse
 
+from app.services.uri import uri_host
 from app.models.enums import ProxyType
 from app.models.inbound import Host, Inbound
 from app.models.node import Node
@@ -188,4 +189,4 @@ def build_link(
     # Пароль уезжает в userinfo, а имя пользователя нужно потому, что на
     # сервере включён режим userpass: без него сервер не поймёт, чей это ключ.
     userinfo = f"{quote(user.username, safe='')}:{quote(password, safe='')}"
-    return f"hysteria2://{userinfo}@{address}:{port}/?{query}#{quote(remark)}"
+    return f"hysteria2://{userinfo}@{uri_host(address)}:{port}/?{query}#{quote(remark)}"

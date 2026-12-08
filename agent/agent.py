@@ -23,6 +23,7 @@ import concurrent.futures
 import hmac
 import ipaddress
 import platform
+import secrets
 import shutil
 import tempfile
 import zipfile
@@ -44,7 +45,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
 
 # Версия агента. Увеличивается при каждом изменении этого файла: панель
 # сравнивает её со своей и показывает, на каких нодах агент устарел.
-AGENT_VERSION = 10
+AGENT_VERSION = 11
 
 AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")
 AGENT_HOST = os.getenv("AGENT_HOST", "0.0.0.0")
@@ -1105,10 +1106,10 @@ def update_xray(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 #              после первых килобайт, как бывает при фильтрации 2026 года.
 
 CHECK_URL = os.getenv("CHECK_URL", "https://www.gstatic.com/generate_204")
+CHECK_DOWNLOAD_BYTES = max(1, int(os.getenv("CHECK_DOWNLOAD_BYTES", "1000000")))
 CHECK_DOWNLOAD_URL = os.getenv(
-    "CHECK_DOWNLOAD_URL", "https://speed.cloudflare.com/__down?bytes=1000000"
+    "CHECK_DOWNLOAD_URL", f"https://speed.cloudflare.com/__down?bytes={CHECK_DOWNLOAD_BYTES}"
 )
-CHECK_DOWNLOAD_BYTES = int(os.getenv("CHECK_DOWNLOAD_BYTES", "1000000"))
 CHECK_LIMIT = 64
 CHECK_WORKERS = int(os.getenv("CHECK_WORKERS", "4"))
 CHECK_TLS_TIMEOUT = 8.0
@@ -1199,6 +1200,84 @@ def _wait_port(port: int, process: subprocess.Popen, timeout: float = 5.0) -> bo
         except OSError:
             time.sleep(0.1)
     return False
+
+
+# Временный процесс для проверки нового SNI. Одна проверка на ноду.
+_preview_lock = threading.Lock()
+_preview = {}
+
+
+def _stop_preview(lease: str) -> None:
+    with _preview_lock:
+        if _preview.get("lease") != lease:
+            return
+        process = _preview["process"]
+        process.terminate()
+        process.wait()
+        _preview["timer"].cancel()
+        _preview.clear()
+
+
+@app.post("/domain-preview", dependencies=[Depends(require_token)])
+def start_domain_preview(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    domain = payload.get("domain", "")
+    if not isinstance(domain, str) or not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", domain):
+        raise HTTPException(400, "Недопустимый домен")
+    port = int(os.getenv("DOMAIN_PREVIEW_PORT", "24443"))
+    with _preview_lock:
+        if _preview:
+            raise HTTPException(409, "Уже запущена проверка домена")
+        config = json.loads(XRAY_CONFIG.read_text(encoding="utf-8"))
+        inbound = next((i for i in config["inbounds"] if i.get("tag") == payload.get("tag")), None)
+        if not inbound or inbound.get("streamSettings", {}).get("security") != "reality":
+            raise HTTPException(400, "Подключение REALITY отсутствует в рабочей конфигурации")
+        clients = [c for c in inbound["settings"].get("clients", [])
+                   if c.get("email", "").split("|")[0] == "__probe__"]
+        if not clients:
+            raise HTTPException(409, "В конфигурации нет служебного ключа зонда")
+        if any(str(i.get("port")) == str(port) for i in config["inbounds"]) or port == AGENT_PORT:
+            raise HTTPException(409, "Проверочный порт занят рабочим подключением")
+        inbound["port"] = port
+        inbound["settings"]["clients"] = clients
+        reality = inbound["streamSettings"]["realitySettings"]
+        reality["dest"] = domain + ":443"
+        reality["serverNames"] = [domain]
+        config["inbounds"] = [inbound]
+        api = config.pop("api", {})
+        rules = config.get("routing", {}).get("rules", [])
+        config["routing"]["rules"] = [r for r in rules if r.get("outboundTag") != api.get("tag")]
+        config["log"] = {"loglevel": "none"}
+        # GNU timeout завершит временное ядро и при аварийной остановке агента.
+        # Открытый чужим процессом порт не должен пройти проверку готовности.
+        try:
+            with socket.socket() as test_socket:
+                test_socket.bind(("0.0.0.0", port))
+        except OSError as exc:
+            raise HTTPException(409, f"Проверочный порт {port} занят") from exc
+        with tempfile.TemporaryDirectory(prefix="vpn-domain-") as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            process = subprocess.Popen(
+                ["timeout", "-k", "2", "120", XRAY_BIN, "run", "-config", str(path)],
+                start_new_session=True, env=dict(os.environ, XRAY_LOCATION_ASSET=XRAY_ASSETS),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if not _wait_port(port, process) or process.poll() is not None:
+                process.terminate()
+                process.wait()
+                raise HTTPException(409, "Не удалось открыть проверочный порт")
+        lease = secrets.token_hex(16)
+        timer = threading.Timer(115, _stop_preview, args=(lease,))
+        timer.daemon = True
+        _preview.update(lease=lease, timer=timer, process=process)
+        timer.start()
+        return {"lease": lease, "port": port}
+
+
+@app.post("/domain-preview/stop", dependencies=[Depends(require_token)])
+def stop_domain_preview(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    _stop_preview(str(payload.get("lease") or ""))
+    return {"ok": True}
 
 
 def check_tunnel(outbound: Dict[str, Any]) -> Dict[str, Any]:

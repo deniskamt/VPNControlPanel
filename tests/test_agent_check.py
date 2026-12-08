@@ -222,3 +222,82 @@ def test_neighbor_names_keep_wildcard_base(agent, monkeypatch):
     monkeypatch.setattr(module, "_certificate_names",
                         lambda cert: ["*.shop.example", "shop.example", "Www.Blog.Example"])
     assert module._neighbor_names("10.0.0.1") == ["shop.example", "www.blog.example"]
+
+
+def test_domain_preview_uses_only_probe_key_and_cleans_up(agent, monkeypatch, tmp_path):
+    module, client = agent
+    config = {"inbounds": [{"tag": "vision", "listen": "0.0.0.0", "port": 443,
+              "settings": {"clients": [{"email": "user|1"}, {"email": "__probe__|1"}]},
+              "streamSettings": {"security": "reality", "realitySettings": {"dest": "old:443"}}}],
+              "api": {"tag": "api"}, "routing": {"rules": []}}
+    original = json.dumps(config)
+    module.XRAY_CONFIG.write_text(original)
+    port = _free_port()
+    monkeypatch.setenv("DOMAIN_PREVIEW_PORT", str(port))
+    captured = {}
+    class Process:
+        def __init__(self, command, **kwargs):
+            captured.update(json.loads(Path(command[-1]).read_text()))
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            captured["stopped"] = True
+
+        def wait(self):
+            pass
+
+    monkeypatch.setattr(module.subprocess, "Popen", Process)
+    monkeypatch.setattr(module, "_wait_port", lambda *args: True)
+    payload = {"tag": "vision", "domain": "candidate.example"}
+    assert client.post("/domain-preview", json=payload).status_code == 401
+    with socket.socket() as busy:
+        busy.bind(("0.0.0.0", port))
+        assert client.post("/domain-preview", json=payload, headers=AUTH).status_code == 409
+    lease = client.post("/domain-preview", json=payload, headers=AUTH).json()
+    assert lease["port"] == port
+    assert client.post("/domain-preview", json=payload, headers=AUTH).status_code == 409
+    preview = captured["inbounds"][0]
+    assert preview["settings"]["clients"] == [{"email": "__probe__|1"}]
+    assert preview["streamSettings"]["realitySettings"]["dest"] == "candidate.example:443"
+    assert preview["port"] == port
+    client.post("/domain-preview/stop", headers=AUTH, json={"lease": "stale"})
+    assert not captured.get("stopped")
+    client.post("/domain-preview/stop", headers=AUTH, json=lease)
+    assert captured["stopped"] and not module._preview
+    assert module.XRAY_CONFIG.read_text() == original
+
+
+def test_preview_stop_closes_only_the_temporary_listener(agent, monkeypatch, tmp_path):
+    module, client = agent
+    executable = tmp_path / "test-listener"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, socket, sys, time\n"
+        "port = json.load(open(sys.argv[-1]))['inbounds'][0]['port']\n"
+        "with socket.socket() as sock:\n"
+        "    sock.bind(('127.0.0.1', port))\n"
+        "    sock.listen()\n"
+        "    time.sleep(120)\n"
+    )
+    executable.chmod(0o700)
+    port = _free_port()
+    monkeypatch.setenv("DOMAIN_PREVIEW_PORT", str(port))
+    monkeypatch.setattr(module, "XRAY_BIN", str(executable))
+    with socket.socket() as live:
+        live.bind(("127.0.0.1", 0))
+        live.listen()
+        original = json.dumps({"inbounds": [{"tag": "in", "port": live.getsockname()[1],
+            "settings": {"clients": [{"email": "__probe__|1"}]},
+            "streamSettings": {"security": "reality", "realitySettings": {}}}],
+            "routing": {"rules": []}})
+        module.XRAY_CONFIG.write_text(original)
+        response = client.post("/domain-preview", headers=AUTH, json={"tag": "in", "domain": "test.example"})
+        assert response.status_code == 200
+        assert client.post("/domain-preview/stop", headers=AUTH, json=response.json()).is_success
+        with socket.socket() as check:
+            assert check.connect_ex(("127.0.0.1", port)) != 0
+        with socket.create_connection(live.getsockname(), timeout=1):
+            pass
+        assert module.XRAY_CONFIG.read_text() == original

@@ -6,7 +6,7 @@
     <span class="muted">—</span>
   {% elif item.ok %}
     <span class="badge ok">{% if kind == 'download' %}{{ item.bytes | bytes }}{% else %}работает{% endif %}</span>
-    {% if item.ms is not none %}<div class="muted sub-line">{{ item.ms }} мс</div>{% endif %}
+    {% if item.ms is not none %}<div class="muted sub-line">{{ item.ms }} мс{% if kind == 'download' and item.ms and item.bytes %} · {{ (item.bytes * 0.008 / item.ms) | round(1) }} Мбит/с{% endif %}</div>{% endif %}
   {% else %}
     <span class="badge {{ 'warn' if kind == 'download' else 'err' }}" title="{{ item.error or '' }}">{{ 'обрывается' if kind == 'download' else 'нет' }}</span>
     <div class="muted sub-line probe-error">{{ (item.error or '')[:60] }}</div>
@@ -200,7 +200,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
           <th title="SNI в настройках подключения и SNI последней завершённой проверки">Маскировочный домен</th>
           <th title="Доходит ли TLS-рукопожатие до сервера под этим доменом">TLS до сервера</th>
           <th title="Поднимается ли подключение и открывается ли страница через него">Туннель</th>
-          <th title="Скачивается ли ~1 МБ: так видно соединения, которые «замерзают» после первых килобайт">Загрузка</th>
+          <th title="Средняя скорость короткой загрузки с учётом установки соединения. Пиковая скорость канала может отличаться.">Загрузка</th>
           <th title="Открывается ли сам маскировочный сайт из России напрямую">Домен из России</th>
         </tr>
       </thead>
@@ -227,7 +227,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
             {% if not row.bridge and row.security == 'reality' and row.node_id not in shown.ids and probe.is_enabled %}
             {% set shown.ids = shown.ids + [row.node_id] %}
             <form class="inline" method="post" action="/probes/{{ probe.id }}/find-domain/{{ row.node_id }}"
-                  data-confirm="Проверить до пяти доменов для {{ row.node }}? Каждый вариант ставится на сервер и проверяется подключением — до нескольких минут, подключения на нём будут коротко прерываться.">
+                  data-confirm="Проверить до пяти доменов для {{ row.node }}? Кандидаты проверяются на временном порту. Применение выбранного домена один раз перезапустит рабочий Xray.">
               <button class="small" type="submit" {% if panel.running or panel.healing %}disabled{% endif %}>Подобрать рабочий домен</button>
             </form>
             {% endif %}
@@ -273,7 +273,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
       <div class="probe-hidden-item">
         <span class="badge warn">убран из подписок</span>
         {{ flag(node.country) }} <b>{{ node.name }}</b>
-        <span class="muted">— вернётся после успешного подбора домена или стабильной работы.</span>
+        <span class="muted">— вернётся после успешных проверок рабочего порта.</span>
         <form class="inline" method="post" action="/probes/unhide/{{ node.id }}">
           <button class="small" type="submit" title="Вернуть сервер и запретить его автоскрытие">Вернуть сейчас</button>
         </form>
@@ -321,8 +321,7 @@ AGENT_TOKEN={{ probe.agent_token }} PANEL_URL={{ panel_url }} bash install_agent
     {% endfor %}
     <p class="muted" style="margin:8px 0 0">
       {% if upstreams %}
-      Кандидаты на выход: {{ upstreams | join(', ') }}. Xray выбирает выход
-      по задержке до контрольного URL. Статус выше показывает, запущен ли Xray.
+      Кандидаты на выход: {{ upstreams | join(', ') }}. {% if prefer_throughput %}Мост предпочитает выход по двум замерам загрузки со своего зонда. При отсутствии замеров или недоступности выхода действует выбор по задержке.{% else %}Xray выбирает выход по задержке до контрольного URL.{% endif %} Статус выше показывает, запущен ли Xray.
       {% else %}
       Нет серверов, доступных для выбора в качестве выхода.
       {% endif %}

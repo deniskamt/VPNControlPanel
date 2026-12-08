@@ -331,6 +331,28 @@ async def _run(session: AsyncSession, probe: Probe, load_nodes) -> None:
     merged, events = merge(probe.results or {}, targets, results, now)
     # Новые словари, а не правка на месте: иначе SQLAlchemy не заметит
     # изменений в JSON-колонках.
+    from app.core.config import settings
+    from app.services import bridge
+    if settings.BRIDGE_PREFER_THROUGHPUT and any(
+        n.bridge and bridge.agent_endpoint(n) == (probe.address.lower(), probe.agent_port)
+        for n in nodes
+    ):
+        eligible = {t["key"] for t in build_targets(bridge.upstream_nodes(nodes), identity)[:bridge.MAX_UPSTREAMS]}
+        prior = probe.results or {}
+        if not probe.last_run_at or (datetime.utcnow() - probe.last_run_at).total_seconds() > max(180, 3 * settings.PROBE_INTERVAL):
+            prior = {}
+        fixes = dict(probe.fixes or {})
+        incumbent = fixes.get("preferred_exit")
+        choice = bridge.measured_exit(prior, merged, eligible, incumbent)
+        # При рабочем выходе не перезаливаем конфиг чаще раза в час из-за шума
+        # коротких измерений. Отказавший выход этого ограничения не ждёт.
+        changed_at = fixes.get("preferred_exit_at")
+        if (choice and incumbent in eligible and merged.get(incumbent, {}).get("state") == "ok"
+                and changed_at and (datetime.utcnow() - datetime.fromisoformat(changed_at)).total_seconds() < 3600):
+            choice = incumbent
+        if choice != incumbent:
+            fixes.update(preferred_exit=choice, preferred_exit_at=now)
+            probe.fixes = fixes
     probe.results = merged
     probe.domains = domain_results
     probe.last_run_at = datetime.utcnow()
@@ -350,10 +372,15 @@ async def _run(session: AsyncSession, probe: Probe, load_nodes) -> None:
 
 async def heal(session: AsyncSession, probe: Probe, client: NodeClient, nodes, merged) -> None:
     """Исправить то, что можно исправить без человека (см. probe_fix)."""
+    reverted = await probe_fix.confirm_domains(session, probe, nodes, merged)
     todo = probe_fix.plan(
         nodes, merged, probe.fixes or {},
         auto_hide=probe.auto_hide, auto_port=probe.auto_port, auto_domain=probe.auto_domain,
     )
+    if reverted:
+        todo.rotate_domains = [(n, d) for n, d in todo.rotate_domains if n not in reverted]
+        from app.services.worker import trigger_sync
+        trigger_sync()
     if todo.move_ports and (probe.agent_version or 0) < REACH_AGENT_VERSION:
         for inbound_id, _ in todo.move_ports:
             todo.notes[f"port-agent:{inbound_id}"] = (
@@ -456,45 +483,46 @@ def _reachable(probe: Probe) -> None:
         probe.fixes = fixes
 
 
-# После заливки конфига Xray на сервере перезапускается — пара секунд.
-APPLY_SETTLE = 4
-
-
 def domain_tester(session: AsyncSession, client: NodeClient):
-    """Проверка для перебора доменов: сохранить, залить конфиг на сервер и
-    подключиться через него из России и вернуть рабочие подключения
-    (туннель и загрузка)."""
-    from app.services.node_manager import load_users, sync_node
-
-    users_cache: List[User] = []
-
-    async def works(node: Node, sni: Optional[str], inbound_ids: set[int]) -> set[int]:
-        await session.commit()
-        if not users_cache:
-            users_cache.extend(await load_users(session))
-        if not await sync_node(session, node, users=users_cache, force=True):
-            raise NodeError("агент сервера не применил конфигурацию")
-        if sni is None:
-            return set()
-        await asyncio.sleep(APPLY_SETTLE)
+    """Проверить копию подключения с новым SNI на временном порту ноды."""
+    async def works(node: Node, sni: str, inbound_ids: set[int]) -> set[int]:
         identity = await probe_identity.load(session, create=True)
-        targets = []
-        target_inbounds = {}
-        for target in build_targets([node], identity):
-            inbound_id = int(target["key"].split(":")[1])
-            if target["sni"] == sni and inbound_id in inbound_ids:
-                targets.append(target)
-                target_inbounds[target["key"]] = inbound_id
-        if not targets:
-            raise NodeError("у зонда нет подключения с новым SNI. Проверьте SNI в настройках хостов")
-        answer = await client.check([
-            {key: target[key] for key in ("key", "outbound", "host", "port", "sni")}
-            for target in targets
-        ])
-        return {
-            target_inbounds[item["key"]] for item in answer.get("results") or []
-            if item.get("key") in target_inbounds and classify(item) == "ok"
-        }
+        agent = NodeClient(node)
+        working = set()
+        for inbound in node.inbounds:
+            if inbound.id not in inbound_ids:
+                continue
+            targets = []
+            for _, item, host in iter_connections([node]):
+                if item.id != inbound.id or (host and host.sni):
+                    continue
+                target = _target(node, item, host, identity)
+                if target and target["label"]["security"] == "reality":
+                    targets.append(target)
+            if not targets:
+                continue
+            preview = await agent.start_preview(inbound.tag, sni)
+            try:
+                for target in targets:
+                    target["port"] = preview["port"]
+                    target["sni"] = sni
+                    outbound = target["outbound"]
+                    outbound["streamSettings"]["realitySettings"]["serverName"] = sni
+                    for group in ("vnext", "servers"):
+                        for endpoint in outbound["settings"].get(group, []):
+                            endpoint["port"] = preview["port"]
+                answer = await client.check(targets)
+                results = {r.get("key"): r for r in answer.get("results", [])}
+                if all(classify(results.get(t["key"], {})) == "ok" for t in targets):
+                    working.add(inbound.id)
+                elif not any((results.get(t["key"], {}).get("tls") or {}).get("ok") for t in targets):
+                    reach = await client.reach([{"host": t["host"], "port": t["port"]} for t in targets])
+                    if not any(item.get("state") == "open" for item in reach.get("results", [])):
+                        raise NodeError(f"зонд не видит проверочный TCP-порт {preview['port']}. "
+                                        "Проверьте доступ с адреса зонда")
+            finally:
+                await agent.stop_preview(preview["lease"])
+        return working
 
     return works
 
@@ -527,9 +555,12 @@ def find_domain_in_background(probe_id: int, node_id: int) -> None:
                     client = NodeClient(probe, timeout=PROBE_TIMEOUT)
                     todo = probe_fix.Plan(rotate_domains=[(node.id, sni)])
                     done, fresh = await probe_fix.apply(
-                        client, probe, nodes, todo, try_domain=domain_tester(session, client)
+                        client, probe, nodes, todo, try_domain=domain_tester(session, client), session=session
                     )
                     await session.commit()
+                    if todo.config_changed:
+                        from app.services.worker import trigger_sync
+                        trigger_sync()
                     if done or fresh:
                         notifier.notify_background(probe_fix.report(probe.name, done, fresh))
             except Exception as exc:  # noqa: BLE001

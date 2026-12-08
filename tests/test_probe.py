@@ -235,43 +235,36 @@ def test_one_missed_run_is_not_an_error():
 def test_domain_tester_validates_only_selected_inbounds(monkeypatch):
     import asyncio
 
-    from app.services import node_manager
+    server = make_node([make_inbound(id=1), make_inbound(id=2)])
+    stopped = []
 
-    selected = make_inbound(id=1)
-    unrelated = make_inbound(id=2)
-    server = make_node([selected, unrelated])
-    commits = []
+    class ServerAgent:
+        def __init__(self, node):
+            assert node is server
 
-    class Session:
-        async def commit(self):
-            commits.append(True)
+        async def start_preview(self, tag, domain):
+            assert domain == "candidate.example"
+            return {"port": 24443, "lease": "lease"}
+
+        async def stop_preview(self, lease):
+            stopped.append(lease)
 
     class Agent:
         async def check(self, targets):
             assert [target["key"] for target in targets] == ["1:1:0"]
-            return {"results": [
-                _result("1:1:0", tunnel=False),
-                _result("1:2:0"),
-            ]}
-
-    async def load_users(session):
-        return [key()]
-
-    async def sync_node(session, node, *, users, force):
-        assert node is server and force
-        return True
+            outbound = targets[0]["outbound"]
+            assert outbound["settings"]["vnext"][0]["port"] == 24443
+            assert outbound["streamSettings"]["realitySettings"]["serverName"] == "candidate.example"
+            return {"results": [_result("1:1:0", tunnel=False), _result("1:2:0")]}
 
     async def identity(session, *, create):
         return key()
 
-    monkeypatch.setattr(node_manager, "load_users", load_users)
-    monkeypatch.setattr(node_manager, "sync_node", sync_node)
     monkeypatch.setattr(probe_identity, "load", identity)
-    monkeypatch.setattr(probe, "APPLY_SETTLE", 0)
-
-    tester = probe.domain_tester(Session(), Agent())
-    assert asyncio.run(tester(server, "www.microsoft.com", {1})) == set()
-    assert commits == [True]
+    monkeypatch.setattr(probe, "NodeClient", ServerAgent)
+    tester = probe.domain_tester(object(), Agent())
+    assert asyncio.run(tester(server, "candidate.example", {1})) == set()
+    assert stopped == ["lease"]
 
 
 def test_probe_recovers_token_from_registered_agent_at_the_same_endpoint():

@@ -72,6 +72,7 @@ async def list_probes(
             "page": "probes",
             "panel_url": settings.PANEL_URL,
             "probe_interval": settings.PROBE_INTERVAL,
+            "prefer_throughput": settings.BRIDGE_PREFER_THROUGHPUT,
             "probes": await _probe_panels(session, nodes),
             "hidden_nodes": [node for node in nodes if node.probe_hidden],
             "pinned_nodes": [node for node in nodes if node.probe_keep_visible],

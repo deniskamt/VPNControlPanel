@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import now_ts
@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.models.access import UserNodeAccess
 from app.models.enums import DataLimitResetStrategy, NodeStatus, ProxyType, UserStatus
 from app.models.node import Node
+from app.models.probe import Probe
 from app.models.usage import NodeUsage, NodeUserInboundUsage, NodeUserUsage, SystemUsage
 from app.models.user import User
 from app.services import hysteria, notifier, probe_identity, stats_email
@@ -95,7 +96,18 @@ async def node_config(session: AsyncSession, node: Node, users: List[User]) -> d
         from app.services import bridge
 
         upstreams = bridge.upstream_outbounds(await load_nodes(session), key)
-    return build_node_config(node, users, key, upstreams)
+    config = build_node_config(node, users, key, upstreams)
+    if upstreams and settings.BRIDGE_PREFER_THROUGHPUT:
+        address, port = bridge.agent_endpoint(node)
+        cutoff = datetime.utcnow() - timedelta(seconds=max(180, 3 * settings.PROBE_INTERVAL))
+        probe = await session.scalar(select(Probe).where(
+            Probe.is_enabled.is_(True), func.lower(Probe.address) == address,
+            Probe.agent_port == port, Probe.last_run_at >= cutoff, Probe.status == "connected",
+        ).order_by(Probe.last_run_at.desc(), Probe.id).limit(1))
+        choice = (probe.fixes or {}).get("preferred_exit") if probe else None
+        if choice:
+            bridge.prefer_exit(config, choice)
+    return config
 
 
 async def sync_node(
