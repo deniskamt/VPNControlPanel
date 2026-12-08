@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Вход — VPN Panel</title>
-  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="{{ asset('css/app.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/glass.css') }}">
 </head>
 <body>
 <div class="login-wrap">
   <form class="login-box" method="post" action="/login">
-    <h1>VPN Panel</h1>
+    <h1><i class="brand-mark" aria-hidden="true"></i>NexloVPN</h1>
     {% if error %}<div class="error">{{ error }}</div>{% endif %}
     <input type="hidden" name="next" value="{{ next }}">
     <div class="form-row">
