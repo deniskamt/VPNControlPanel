@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 from app.models.user import User
+from app.services.flags import country_code
 
 UPSTREAM_PREFIX = "up-"
 BALANCER_TAG = "UPSTREAM"
@@ -61,14 +62,22 @@ def is_bridge(node: Any) -> bool:
     return bool(getattr(node, "bridge", False))
 
 
+def agent_endpoint(node: Any) -> tuple[str, int]:
+    return ((node.agent_host or node.address).lower(), node.agent_port)
+
+
 def upstream_nodes(nodes: Sequence[Any]) -> List[Any]:
-    """Куда мост может вести трафик: включённые иностранные серверы, кроме
-    убранных зондом (их IP заблокирован в России — оттуда не дойти)."""
+    """Доступные выходы, кроме российских серверов и агентов самих мостов."""
+    bridge_endpoints = {
+        agent_endpoint(node) for node in nodes if node.is_enabled and is_bridge(node)
+    }
     return [
         node for node in nodes
-        if node.is_enabled and not is_bridge(node) and not getattr(node, "probe_hidden", False)
+        if node.is_enabled and not is_bridge(node)
+        and not getattr(node, "probe_hidden", False)
+        and country_code(node.country) != "RU"
+        and agent_endpoint(node) not in bridge_endpoints
     ]
-
 
 def upstream_outbounds(nodes: Sequence[Any], key: Optional[User]) -> List[Dict[str, Any]]:
     """Выходы моста — те же подключения, что получает пользователь, только

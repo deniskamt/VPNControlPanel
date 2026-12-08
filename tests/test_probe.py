@@ -40,7 +40,8 @@ def make_inbound(**overrides):
 def make_node(inbounds, **overrides):
     data = {
         "id": 1, "name": "DE-1", "address": "de1.example.com", "country": "DE",
-        "inbounds": inbounds, "is_enabled": True, "sort_order": 0,
+        "inbounds": inbounds, "is_enabled": True, "sort_order": 0, "agent_host": None,
+        "agent_port": 8443,
     }
     data.update(overrides)
     return SimpleNamespace(**data)
@@ -437,5 +438,21 @@ def test_probe_page_shows_shared_controls_once_for_multiple_probes(monkeypatch):
     assert html.count('id="probe-1"') == html.count('id="probe-2"') == 1
     assert html.count('action="/probes/unhide/10"') == 1
     assert html.count("Мосты через Россию") == 1
+    assert "Этот агент также используется серверами Закреплённый сервер" in html
     assert html.count(outcome) == 1 and "Нужна проверка порта" in html
     assert probes._back(2).headers["location"] == "/probes#probe-2"
+
+
+def test_bridge_upstreams_exclude_russian_servers_and_shared_agents():
+    from app.services import bridge
+
+    bridge_node = make_node([make_inbound()], bridge=True, agent_host="bridge.example")
+    duplicate = make_node([make_inbound()], id=2, agent_host="BRIDGE.example")
+    russian = make_node([make_inbound()], id=3, country="Россия", address="russia.example")
+    foreign = make_node([make_inbound()], id=4, country="FI", address="finland.example")
+    hidden = make_node([make_inbound()], id=5, country="NL", probe_hidden=True)
+    disconnected = make_node([make_inbound()], id=6, is_enabled=False)
+    nodes = [bridge_node, duplicate, russian, foreign, hidden, disconnected]
+
+    assert bridge.upstream_nodes(nodes) == [foreign]
+    assert [item["tag"] for item in bridge.upstream_outbounds(nodes, key())] == ["up-4-1-0"]

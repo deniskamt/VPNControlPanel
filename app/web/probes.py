@@ -59,6 +59,11 @@ async def list_probes(
     admin: Admin = Depends(web_admin),
 ):
     nodes = await load_nodes(session, only_enabled=False)
+    bridges = [node for node in nodes if node.bridge]
+    by_endpoint: Dict[tuple[str, int], List[str]] = {}
+    for node in nodes:
+        if node.is_enabled:
+            by_endpoint.setdefault(bridge_service.agent_endpoint(node), []).append(node.name)
     return templates.TemplateResponse(
         request,
         "probes.html",
@@ -70,7 +75,12 @@ async def list_probes(
             "probes": await _probe_panels(session, nodes),
             "hidden_nodes": [node for node in nodes if node.probe_hidden],
             "pinned_nodes": [node for node in nodes if node.probe_keep_visible],
-            "bridges": [node for node in nodes if node.bridge],
+            "bridges": bridges,
+            "shared_bridge_agents": {
+                node.id: [name for name in by_endpoint.get(bridge_service.agent_endpoint(node), [])
+                          if name != node.name]
+                for node in bridges if node.is_enabled
+            },
             "upstreams": [node.name for node in bridge_service.upstream_nodes(nodes)],
         },
     )
