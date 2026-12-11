@@ -7,7 +7,7 @@
 
 from base64 import b64encode
 from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -126,22 +126,29 @@ async def subscription(
     session: AsyncSession = Depends(get_session),
 ):
     user = await _resolve_user(session, token)
-    links: List[str] = await user_service.user_links(session, user)
     options = await settings_store.get_all(session)
     await _touch(session, user, request)
-
+    headers = _headers(user, options)
+    headers["Vary"] = "User-Agent"
     if fmt == "json":
-        # Подключения с усиленной маскировкой живут только здесь: обычная
-        # ссылка их параметры передать не умеет.
+        return JSONResponse(await user_service.user_profiles(session, user), headers=headers)
+
+    links = await user_service.user_links(session, user)
+    pilot = {name.strip() for name in settings.SUBSCRIPTION_PILOT_USERS.split(",")}
+    agent = request.headers.get("user-agent", "").lower()
+    is_happ = agent == "happ" or agent.startswith("happ/")
+    if fmt is None and user.username in pilot and is_happ and links and all(
+        link.startswith(("vless://", "vmess://", "trojan://", "ss://")) for link in links
+    ):
         profiles = await user_service.user_profiles(session, user)
-        return JSONResponse(profiles, headers=_headers(user, options))
+        if len(profiles) == len(links):
+            return JSONResponse(profiles, headers=headers)
 
     body = "\n".join(links)
     if fmt == "plain":
-        return PlainTextResponse(body, headers=_headers(user, options))
-
+        return PlainTextResponse(body, headers=headers)
     encoded = b64encode(body.encode("utf-8")).decode("utf-8")
-    return PlainTextResponse(encoded, headers=_headers(user, options))
+    return PlainTextResponse(encoded, headers=headers)
 
 
 @router.get("/{token}/info")

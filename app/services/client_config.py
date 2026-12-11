@@ -19,7 +19,9 @@ from app.models.inbound import Host, Inbound
 from app.models.node import Node
 from app.models.user import User
 from app.services import shadowsocks, xhttp
-from app.services.links import DEFAULT_REMARK, _effective_security, _remark, reality_sni
+from app.services.links import (
+    DEFAULT_REMARK, _effective_security, _remark, reality_sni, user_remarks, user_rows,
+)
 
 # Локальные порты, которые клиент поднимает у себя.
 SOCKS_PORT = 10808
@@ -185,29 +187,11 @@ def build_profile(
 
 def build_user_profiles(user: User, nodes: List[Node]) -> List[Dict[str, Any]]:
     """Профили по всем доступным пользователю подключениям."""
-    allowed_ids = {inbound.id for inbound in user.inbounds}
-    profiles: List[Dict[str, Any]] = []
-
-    for node in sorted(nodes, key=lambda item: (item.sort_order, item.id)):
-        if not node.is_enabled or getattr(node, "probe_hidden", False) or not user.allowed_on(node):
-            continue
-        for inbound in sorted(node.inbounds, key=lambda item: item.id):
-            if not inbound.is_enabled or inbound.id not in allowed_ids:
-                continue
-
-            hosts = [
-                host
-                for host in inbound.hosts
-                if not host.is_disabled and host.node_id in (None, node.id)
-            ]
-            if hosts:
-                for host in hosts:
-                    profile = build_profile(user, inbound, node, host)
-                    if profile:
-                        profiles.append(profile)
-            else:
-                profile = build_profile(user, inbound, node)
-                if profile:
-                    profiles.append(profile)
-
+    rows = user_rows(user, nodes)
+    profiles = []
+    for (node, inbound, host), remark in zip(rows, user_remarks(user, rows)):
+        profile = build_profile(user, inbound, node, host)
+        if profile:
+            profile["remarks"] = remark
+            profiles.append(profile)
     return profiles

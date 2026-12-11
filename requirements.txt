@@ -5,6 +5,8 @@
 # Нижние границы — проверенный минимум, верхние — следующий мажор.
 
 fastapi>=0.115.6,<1
+# Совместимо с вызовом get_logger в FastAPI 0.165.1 (как в install_agent.sh).
+opentelemetry-api<1.46
 uvicorn[standard]>=0.34.0,<1
 jinja2>=3.1.5,<4
 python-multipart>=0.0.20,<1

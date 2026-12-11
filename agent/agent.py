@@ -45,7 +45,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
 
 # Версия агента. Увеличивается при каждом изменении этого файла: панель
 # сравнивает её со своей и показывает, на каких нодах агент устарел.
-AGENT_VERSION = 11
+AGENT_VERSION = 12
 
 AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")
 AGENT_HOST = os.getenv("AGENT_HOST", "0.0.0.0")
@@ -75,15 +75,23 @@ HYSTERIA_KEY = Path(os.getenv("HYSTERIA_KEY", "/usr/local/etc/xray/hysteria.key"
 SSL_CERTFILE = os.getenv("SSL_CERTFILE", "")
 SSL_KEYFILE = os.getenv("SSL_KEYFILE", "")
 
+_core_lock = threading.Lock()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     xray.start()
     # Конфиг Hysteria2 мог остаться с прошлого запуска — поднимаем и её,
     # иначе после перезагрузки сервера протокол молча пропал бы.
     hysteria.start()
+    stopping = threading.Event()
+    watchdog = threading.Thread(target=_watch_xray, args=(stopping,), daemon=True)
+    watchdog.start()
     try:
         yield
     finally:
+        stopping.set()
+        watchdog.join()
         hysteria.stop()
         xray.stop()
 
@@ -247,6 +255,25 @@ class XrayProcess:
 
 
 xray = XrayProcess()
+
+
+def _watch_xray(stopping: threading.Event) -> None:
+    delay = 5
+    retry_at = 0.0
+    while not stopping.wait(5):
+        with _core_lock:
+            if stopping.is_set():
+                return
+            if xray.running:
+                if xray.started_at and time.time() - xray.started_at >= 300:
+                    delay, retry_at = 5, 0.0
+                continue
+            if not XRAY_CONFIG.is_file() or time.monotonic() < retry_at:
+                continue
+            print("Xray stopped; retrying saved configuration", flush=True)
+            xray.restart()
+            retry_at = time.monotonic() + delay
+            delay = min(delay * 2, 300)
 
 
 class HysteriaProcess:
@@ -575,9 +602,84 @@ def health() -> Dict[str, Any]:
     }
 
 
+def _vless_parts(config):
+    """Отделить списки клиентов, сохранив всё остальное для точного сравнения."""
+    structure = []
+    users = {}
+    for inbound in config.get("inbounds", []):
+        if inbound.get("protocol") != "vless":
+            structure.append(inbound)
+            continue
+        opts = dict(inbound["settings"])
+        clients = opts.pop("clients", [])
+        tag = inbound["tag"]
+        accounts = {client["email"]: client for client in clients}
+        if not tag or tag in users or not all(accounts) or len(accounts) != len(clients):
+            raise ValueError("ambiguous VLESS clients")
+        users[tag] = accounts
+        structure.append({**inbound, "settings": opts})
+    return {**config, "inbounds": structure}, users
+
+
+def _patch_vless(previous, desired):
+    """При любом частичном ответе ядра вызывающий загрузит весь проверенный конфиг."""
+    try:
+        old_structure, old = _vless_parts(previous)
+        new_structure, new = _vless_parts(desired)
+        if old_structure != new_structure:
+            return False
+        changes = []
+        for inbound in desired.get("inbounds", []):
+            tag = inbound.get("tag")
+            if inbound.get("protocol") != "vless":
+                continue
+            remove = [email for email, user in old[tag].items() if new[tag].get(email) != user]
+            add = [user for email, user in new[tag].items() if old[tag].get(email) != user]
+            if remove or add:
+                changes.append((inbound, remove, add))
+        if sum(len(remove) + len(add) for _, remove, add in changes) > 32:
+            return False
+        deadline = time.monotonic() + 10
+        with tempfile.TemporaryDirectory() as work:
+            for inbound, remove, add in changes:
+                tag = inbound["tag"]
+                if remove and not _user_command("rmu", [f"-tag={tag}", "--", *remove],
+                                                len(remove), deadline):
+                    return False
+                if add:
+                    part = {**inbound, "settings": {**inbound["settings"], "clients": add}}
+                    path = Path(work) / "users.json"
+                    path.write_text(json.dumps({"inbounds": [part]}), encoding="utf-8")
+                    if not _user_command("adu", [str(path)], len(add), deadline):
+                        return False
+        return xray.running
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _user_command(command, args, count, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    result = subprocess.run(
+        [XRAY_BIN, "api", command, f"--server={XRAY_API}", *args],
+        capture_output=True, text=True, timeout=min(remaining, 5),
+    )
+    verb = "Added" if command == "adu" else "Removed"
+    # Xray может завершиться с кодом 0 даже после частичного применения.
+    return result.returncode == 0 and result.stdout.rstrip().endswith(
+        f"{verb} {count} user(s) in total."
+    )
+
+
 @app.post("/config", dependencies=[Depends(require_token)])
 def apply_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
-    """Записать новый конфиг и перезапустить Xray."""
+    with _core_lock:
+        return _apply_config(payload)
+
+
+def _apply_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Проверить и применить конфиг под блокировкой процесса Xray."""
     config = payload.get("config")
     if not isinstance(config, dict):
         raise HTTPException(400, "Ожидается поле config с объектом конфига")
@@ -627,13 +729,26 @@ def apply_config(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     if XRAY_CONFIG.exists():
         backup.write_text(XRAY_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
 
-    XRAY_CONFIG.write_text(text, encoding="utf-8")
-    xray.restart()
+    previous = None
+    if payload.get("hot_users") is True and xray.running and backup.exists() and XRAY_CONFIG.exists():
+        try:
+            previous = json.loads(backup.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+
+    # После аварийного рестарта служба должна прочитать целиком новый файл.
+    if XRAY_CONFIG.exists():
+        shutil.copymode(XRAY_CONFIG, rejected)
+    os.replace(rejected, XRAY_CONFIG)
+    patched = previous is not None and _patch_vless(previous, config)
+    if not patched:
+        xray.restart()
 
     if not xray.running:
         # Запоминаем причину до отката: перезапуск на старом конфиге пройдёт
         # успешно и затрёт last_error, а панели нужна именно первая ошибка.
         reason = xray.last_error or "Xray не запустился"
+        rejected.write_text(text, encoding="utf-8")
         if backup.exists():
             # Откатываемся на прошлый рабочий конфиг, чтобы нода не легла.
             XRAY_CONFIG.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
@@ -665,8 +780,9 @@ def _applied() -> Dict[str, Any]:
 
 @app.post("/restart", dependencies=[Depends(require_token)])
 def restart() -> Dict[str, Any]:
-    xray.restart()
-    return {"ok": xray.running, "error": xray.last_error}
+    with _core_lock:
+        xray.restart()
+        return {"ok": xray.running, "error": xray.last_error}
 
 
 def _exit_for_restart() -> None:
@@ -1034,6 +1150,11 @@ _XRAY_ASSETS = {
 
 @app.post("/update-xray", dependencies=[Depends(require_token)])
 def update_xray(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    with _core_lock:
+        return _update_xray(payload)
+
+
+def _update_xray(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Поставить другую версию ядра Xray — с проверкой и откатом.
 
     Новое ядро сначала проверяет текущий конфиг; заменяется оно только если

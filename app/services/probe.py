@@ -184,6 +184,8 @@ def merge(
             "download": result.get("download"),
             "control": result.get("control"),
             "checked_at": now,
+            "last_download_at": now if (result.get("download") or {}).get("ok")
+            and result["download"].get("bytes", 0) > 0 else before.get("last_download_at"),
             "last_ok_at": now if state == "ok" else before.get("last_ok_at"),
             "fail_streak": 0 if state == "ok" else int(before.get("fail_streak") or 0) + 1,
             # Сколько проверок подряд работает: по нему скрытый сервер

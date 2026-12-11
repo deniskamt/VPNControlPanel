@@ -126,6 +126,11 @@
         <td>
           <div class="who">{{ flag(node.country) }} {{ node.name }}{% if node.bridge %} <span class="badge ok" title="Трафик уходит дальше на иностранные серверы">мост</span>{% endif %}{% if node.probe_hidden %} <span class="badge warn" title="Зонд убрал сервер из подписок: IP заблокирован в России">не в подписке</span>{% endif %}</div>
           <div class="mono muted">{{ node.address }}:{{ node.agent_port }}</div>
+          {% if node.id in bridge_routes %}
+            {% set route = bridge_routes[node.id] %}
+            <div class="sub-line">Выбор {{ route.mode }}{% if route.preferred %} · приоритет панели: {{ route.preferred.node }} · {{ route.preferred.inbound }}{% elif route.has_exits and route.mode == "по скорости" %} · пока автоматически по задержке{% endif %}</div>
+            <div class="muted sub-line">{% if route.detail %}{{ route.detail }}{% if route.last_download %} · {% endif %}{% endif %}{% if route.last_download %}Скачивание удалось {{ route.last_download | ago }}{% endif %}</div>
+          {% endif %}
           {% if node.is_private %}
             <span class="badge warn" title="В подписке только у тех, кому выдан">только выбранным · {{ granted.get(node.id, []) | length }}</span>
           {% endif %}

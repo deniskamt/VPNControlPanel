@@ -27,7 +27,7 @@ from app.services.keys import generate_agent_token
 from app.services.node_client import NodeClient, NodeError
 from app.services.node_manager import load_users, poll_node, sync_node
 from app.services.xray_config import config_hash
-from app.services import node_stats, ports, presence, xray_version
+from app.services import bridge, node_stats, ports, presence, xray_version
 from app.services.worker import trigger_sync
 from app.web.templates import templates
 
@@ -88,6 +88,7 @@ async def list_nodes(
             "admin": admin,
             "page": "nodes",
             "nodes": nodes,
+            "bridge_routes": await bridge.route_cards(session, nodes),
             "inbounds": inbounds,
             "new_token": generate_agent_token(),
             # Выбор страны — общий для формы добавления и всех форм правки.

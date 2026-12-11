@@ -22,8 +22,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
+from sqlalchemy import func, select
+
+from app.core.config import settings
+from app.models.probe import Probe
 from app.models.user import User
 from app.services.flags import country_code
 
@@ -92,6 +97,66 @@ def upstream_outbounds(nodes: Sequence[Any], key: Optional[User]) -> List[Dict[s
         outbound["tag"] = UPSTREAM_PREFIX + target["key"].replace(":", "-")
         outbounds.append(outbound)
     return outbounds
+
+
+async def latest_probe(session, node):
+    address, port = agent_endpoint(node)
+    return await session.scalar(select(Probe).where(
+        Probe.is_enabled.is_(True), func.lower(Probe.address) == address,
+        Probe.agent_port == port,
+    ).order_by((Probe.status == "connected").desc(), Probe.last_run_at.desc().nullslast(), Probe.id).limit(1))
+
+
+def fresh_probe(probe):
+    cutoff = datetime.utcnow() - timedelta(seconds=max(180, 3 * settings.PROBE_INTERVAL))
+    return bool(probe and probe.status == "connected" and probe.last_run_at
+                and probe.last_run_at >= cutoff)
+
+
+def preferred_key(probe):
+    if settings.BRIDGE_PREFER_THROUGHPUT and fresh_probe(probe):
+        return (probe.fixes or {}).get("preferred_exit")
+    return None
+
+
+async def route_cards(session, nodes):
+    from app.services import probe_identity
+    from app.services.probe import build_targets
+
+    cards = {}
+    bridges = [node for node in nodes if node.bridge and node.is_enabled]
+    if not bridges:
+        return cards
+    identity = await probe_identity.load(session)
+    targets = build_targets(upstream_nodes(nodes), identity)[:MAX_UPSTREAMS] if identity else []
+    eligible = {target["key"] for target in targets}
+    for node in bridges:
+        probe = await latest_probe(session, node)
+        results = (probe.results or {}) if probe else {}
+        rows = [results[key] for key in eligible if key in results]
+        key = preferred_key(probe)
+        preferred = results.get(key) if key in eligible else None
+        successful = [row for row in rows if (row.get("download") or {}).get("ok")
+                      and (row["download"].get("bytes") or 0) > 0]
+        timestamps = [row.get("last_download_at") for row in rows]
+        timestamps.extend(row.get("checked_at") for row in successful)
+        if not eligible:
+            detail = "Нет доступных выходов"
+        elif not fresh_probe(probe):
+            detail = "Нет свежего замера с этого моста"
+        elif not successful:
+            detail = "Загрузка через выходы не подтверждена"
+        elif settings.BRIDGE_PREFER_THROUGHPUT and not preferred:
+            detail = "Ожидаются два успешных замера"
+        else:
+            detail = ""
+        cards[node.id] = {
+            "mode": "по скорости" if settings.BRIDGE_PREFER_THROUGHPUT else "по задержке",
+            "preferred": preferred, "detail": detail,
+            "has_exits": bool(eligible),
+            "last_download": max(filter(None, timestamps), default=""),
+        }
+    return cards
 
 
 def measured_exit(previous, current, eligible, incumbent):

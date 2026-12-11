@@ -301,3 +301,100 @@ def test_preview_stop_closes_only_the_temporary_listener(agent, monkeypatch, tmp
         with socket.create_connection(live.getsockname(), timeout=1):
             pass
         assert module.XRAY_CONFIG.read_text() == original
+
+
+@needs_xray
+def test_live_vless_change_preserves_stream_and_recovers_core(agent, tmp_path, monkeypatch):
+    """Два клиента на реальном ядре. Первый передаёт данные до и после отзыва второго."""
+    import socketserver
+
+    module, api = agent
+    vpn, control = _free_port(), _free_port()
+    a, b = [dict(id=str(uuid.uuid4()), email=name) for name in ("first", "second")]
+    monkeypatch.setattr(module, "XRAY_API", f"127.0.0.1:{control}")
+    inbound = {"tag": "vpn", "listen": "127.0.0.1", "port": vpn, "protocol": "vless",
+               "settings": {"decryption": "none", "clients": [a]}}
+    config = {"inbounds": [inbound], "outbounds": [{"protocol": "freedom"}],
+              "api": {"tag": "api", "listen": f"127.0.0.1:{control}", "services": ["HandlerService"]}}
+
+    def apply(clients):
+        inbound["settings"]["clients"] = clients
+        response = api.post("/config", json={"config": config, "hot_users": True}, headers=AUTH)
+        assert response.status_code == 200, response.text
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            while data := self.request.recv(65536):
+                self.request.sendall(data)
+
+    def transfer(sock):
+        chunk = b"nexlo-transfer" * 2048
+        sock.sendall(chunk)
+        with sock.makefile("rb") as reader:
+            return reader.read(len(chunk)) == chunk
+
+    apply([a])
+    pid = module.xray.process.pid
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as echo:
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+        forwards, outs, rules = [], [], []
+        for user in [a, b]:
+            tag = user["email"]
+            forwards.append({"tag": tag, "listen": "127.0.0.1", "port": _free_port(),
+                             "protocol": "dokodemo-door",
+                             "settings": {"address": "127.0.0.1", "port": echo.server_address[1]}})
+            outs.append({**_outbound(vpn, user["id"]), "tag": tag})
+            rules.append({"type": "field", "inboundTag": [tag], "outboundTag": tag})
+        path = tmp_path / "client.json"
+        path.write_text(json.dumps({"inbounds": forwards, "outbounds": outs, "routing": {"rules": rules}}))
+        client = subprocess.Popen([XRAY, "run", "-c", str(path)], stdout=subprocess.DEVNULL)
+        try:
+            def connect(index):
+                return socket.create_connection(("127.0.0.1", forwards[index]["port"]), timeout=3)
+
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    first = connect(0)
+                    break
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            with first:
+                assert transfer(first)
+                apply([a, b])
+                with connect(1) as second:
+                    assert transfer(second)
+                apply([a])
+                assert transfer(first)
+                assert module.xray.process.pid == pid
+                with connect(1) as revoked:
+                    try:
+                        assert not transfer(revoked)
+                    except (ConnectionResetError, BrokenPipeError):
+                        pass
+            module.xray.process.kill()
+            module.xray.process.wait(timeout=3)
+            deadline = time.monotonic() + 12
+            while not module.xray.running and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert module.xray.running and module.xray.process.pid != pid
+            with connect(0) as restored:
+                assert transfer(restored)
+            # В этой ветке ядро успело применить операцию, но агент не
+            # получил подтверждение. Полный конфиг восстанавливает согласованность.
+            user_command = module._user_command
+            def ambiguous_result(*args):
+                assert user_command(*args)
+                return False
+            monkeypatch.setattr(module, "_user_command", ambiguous_result)
+            restored_pid = module.xray.process.pid
+            apply([a, b])
+            assert module.xray.process.pid != restored_pid
+            with connect(1) as second:
+                assert transfer(second)
+        finally:
+            client.terminate()
+            client.wait(timeout=5)
+            echo.shutdown()

@@ -207,6 +207,32 @@ def test_subscription_link_serves_configs(client, auth):
     assert response.headers["profile-title"].startswith("base64:")
 
 
+def test_subscription_autoformat_is_scoped(client, auth, inbound, monkeypatch):
+    from app.core.config import settings
+    from app.services import users
+
+    name = "format_pilot"
+    result = client.post("/api/user", headers=auth, json={
+        "username": name, "proxies": {"vless": {}}, "inbounds": {"vless": ["VLESS-REALITY"]},
+    })
+    assert result.status_code in (200, 201), result.text
+    path = result.json()["subscription_url"].replace("https://vpn.example.com", "")
+    happ = {"User-Agent": "Happ/3.1"}
+    legacy = client.get(path, headers=happ).text
+    assert base64.b64decode(legacy).startswith(b"vless://")
+    monkeypatch.setattr(settings, "SUBSCRIPTION_PILOT_USERS", name)
+    response = client.get(path, headers=happ)
+    assert response.json()[0]["outbounds"][0]["protocol"] == "vless"
+    assert "User-Agent" in response.headers["Vary"]
+    assert client.get(path, headers={"User-Agent": "v2rayNG/1.8.5"}).text == legacy
+    assert client.get(path + "?format=plain", headers=happ).text.startswith("vless://")
+
+    async def mixed(*args):
+        return ["vless://example", "hysteria2://example"]
+    monkeypatch.setattr(users, "user_links", mixed)
+    assert b"hysteria2://" in base64.b64decode(client.get(path, headers=happ).text)
+
+
 def test_renewal_keeps_uuid_and_link(client, auth):
     """Продление не должно менять ключи — иначе у клиента отвалится конфиг."""
     before = client.get("/api/user/user_12345", headers=auth).json()
@@ -1494,9 +1520,9 @@ def test_server_access_mode_all_or_selected(client, auth, inbound):
 
 
 def test_probe_panel_and_key_on_servers(client, inbound):
-    """Зонд: окно на странице серверов, ключ попадает в конфиг серверов."""
-    page = client.get("/nodes").text
-    assert 'id="probe"' in page and "Добавить зонд" in page
+    """Зонд: отдельная страница проверки, ключ попадает в конфиг серверов."""
+    page = client.get("/probes").text
+    assert 'action="/probes/create"' in page and "Добавить зонд" in page
     # Пока зонда нет, служебного ключа в конфиге сервера нет.
     assert "__probe__" not in client.get("/nodes/1/config").text
 
@@ -1507,7 +1533,7 @@ def test_probe_panel_and_key_on_servers(client, inbound):
     )
     assert created.status_code == 303, created.text
 
-    page = client.get("/nodes").text
+    page = client.get("/probes").text
     assert "ru.example.com:8443" in page
     assert "install_agent.sh" in page and "Проверить сейчас" in page
     assert "__probe__" in client.get("/nodes/1/config").text
@@ -1518,7 +1544,7 @@ def test_probe_panel_and_key_on_servers(client, inbound):
     assert client.post("/probes/1/toggle", follow_redirects=False).status_code == 303
 
     assert client.post("/probes/1/delete", follow_redirects=False).status_code == 303
-    assert "ru.example.com" not in client.get("/nodes").text
+    assert "ru.example.com" not in client.get("/probes").text
     assert "probe.create" in client.get("/logs").text
 
 
@@ -1533,10 +1559,10 @@ def test_bridge_created_from_probe(client, auth, inbound, monkeypatch):
                             {"domain": "vk.com", "ok": False}]}
 
     monkeypatch.setattr(NodeClient, "probe_domains", fake_domains)
-    created = client.post("/probes/create", data={"name": "РФ", "address": "153.0.0.1"},
+    created = client.post("/probes/create", data={"name": "РФ", "address": "127.0.0.8"},
                           follow_redirects=False)
     assert created.status_code == 303
-    page = client.get("/nodes").text
+    page = client.get("/probes").text
     probe_id = int(re.search(r'action="/probes/(\d+)/bridge"', page).group(1))
     made = client.post(f"/probes/{probe_id}/bridge", follow_redirects=False)
     assert made.status_code == 303, made.text
@@ -1544,7 +1570,7 @@ def test_bridge_created_from_probe(client, auth, inbound, monkeypatch):
     client.post(f"/probes/{probe_id}/bridge", follow_redirects=False)
 
     page = client.get("/nodes").text
-    assert page.count("РФ — мост") >= 1 and "Мост через Россию" in page
+    assert page.count("РФ — мост") >= 1 and "Выбор по задержке" in page
     ids = sorted({int(x) for x in re.findall(r'/nodes/(\d+)/config', page)})
     configs = {i: client.get(f"/nodes/{i}/config").text for i in ids}
     bridges = [text for text in configs.values() if "UPSTREAM" in text]
@@ -1557,7 +1583,7 @@ def test_bridge_created_from_probe(client, auth, inbound, monkeypatch):
     user = client.get("/api/user/user_12345", headers=auth).json()
     path = user["subscription_url"].replace("https://vpn.example.com", "")
     links = base64.b64decode(client.get(path, headers={"User-Agent": "v2rayNG/1.8.5"}).text).decode()
-    assert "153.0.0.1:443" in links and "sni=www.ozon.ru" in links
+    assert "127.0.0.8:443" in links and "sni=www.ozon.ru" in links
 
 
 
@@ -1573,7 +1599,7 @@ def test_any_server_can_become_bridge_and_back(client, inbound, monkeypatch):
     monkeypatch.setattr(NodeClient, "probe_domains", fake_domains)
     created = client.post("/nodes/create", data={
         "name": "Yandex-RU", "address": "51.250.0.1", "agent_host": "127.0.0.1",
-        "agent_port": 9, "agent_token": "ya-token", "country": "RU"}, follow_redirects=False)
+        "agent_port": 10, "agent_token": "ya-token", "country": "RU"}, follow_redirects=False)
     assert created.status_code == 303
     page = client.get("/nodes").text
     node_id = int(re.search(r'action="/nodes/(\d+)/bridge"[^>]*\n[^\n]*Yandex-RU', page).group(1))
@@ -1688,7 +1714,7 @@ def test_unconnected_server_can_become_bridge(client, inbound):
 
     created = client.post("/nodes/create", data={
         "name": "RU-new", "address": "51.250.9.9", "agent_host": "127.0.0.1",
-        "agent_port": 9, "agent_token": "new-token", "country": "RU"}, follow_redirects=False)
+        "agent_port": 11, "agent_token": "new-token", "country": "RU"}, follow_redirects=False)
     assert created.status_code == 303
     page = client.get("/nodes").text
     node_id = int(re.search(r'action="/nodes/(\d+)/bridge"[^>]*\n[^\n]*RU-new', page).group(1))

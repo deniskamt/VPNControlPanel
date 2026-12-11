@@ -100,6 +100,7 @@ class NodeClient:
         config: Dict[str, Any],
         config_hash: str,
         hysteria: Optional[Dict[str, Any]] = None,
+        *, hot_users: bool = False,
     ) -> Dict[str, Any]:
         # Заливка конфига перезапускает Xray, это заметно дольше health-check.
         # А если на ноде нет Hysteria2, агент ещё и скачивает её (~20 МБ).
@@ -108,7 +109,8 @@ class NodeClient:
         return await self._request(
             "POST",
             "/config",
-            json={"config": config, "hash": config_hash, "hysteria": hysteria},
+            json={"config": config, "hash": config_hash, "hysteria": hysteria,
+                  "hot_users": hot_users},
             timeout=max(self.timeout, 120 if hysteria else 30),
         )
 

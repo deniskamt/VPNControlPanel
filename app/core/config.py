@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     SUBSCRIPTION_TITLE: str = "NexloVPN"
     # Через сколько часов клиент должен обновлять подписку.
     SUBSCRIPTION_UPDATE_INTERVAL: int = 12
+    SUBSCRIPTION_PILOT_USERS: str = ""
 
     # --- Токены API --------------------------------------------------------
     # Время жизни админского токена (/api/admin/token), минуты.
@@ -63,6 +64,7 @@ class Settings(BaseSettings):
     BRIDGE_PREFER_THROUGHPUT: bool = False
     # Таймаут запроса к агенту ноды, секунды.
     NODE_TIMEOUT: int = 10
+    VLESS_HOT_UPDATE_NODES: str = ""
 
     # --- Лимит устройств ---------------------------------------------------
     # За какое окно считать уникальные адреса подключений, минуты.

@@ -141,3 +141,32 @@ def test_throughput_choice_requires_two_downloads_and_keeps_failover():
     assert rules[-2]["balancerTag"] == "PREFERRED"
     out = next(o for o in config["outbounds"] if o["tag"] == "up-preferred")
     assert out["settings"]["vnext"][0]["address"] == "n2.example.com"
+
+
+def test_route_card_distinguishes_preference_from_recent_traffic(monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    foreign, ru = setup()
+    when = datetime.utcnow()
+    key = "1:1:0"
+    row = {"node": "Berlin", "inbound": "VLESS", "download": {"ok": True, "bytes": 100},
+           "checked_at": when.isoformat()}
+    probe = SimpleNamespace(status="connected", last_run_at=when,
+                            results={key: row}, fixes={"preferred_exit": key})
+    monkeypatch.setattr(bridge, "latest_probe", AsyncMock(return_value=probe))
+    monkeypatch.setattr(probe_identity, "load", AsyncMock(return_value=probe_identity.as_user(KEY)))
+    def card():
+        return asyncio.run(bridge.route_cards(None, foreign + [ru]))[ru.id]
+
+    monkeypatch.setattr(bridge.settings, "BRIDGE_PREFER_THROUGHPUT", False)
+    assert card()["preferred"] is None and card()["last_download"] == when.isoformat()
+    monkeypatch.setattr(bridge.settings, "BRIDGE_PREFER_THROUGHPUT", True)
+    assert card()["preferred"]["node"] == "Berlin"
+    probe.last_run_at = when - timedelta(days=1)
+    assert card()["preferred"] is None and "свежего" in card()["detail"]
+    probe.last_run_at = when
+    probe.fixes.clear()
+    row.update(download={"ok": False}, last_download_at=when.isoformat())
+    assert "не подтверждена" in card()["detail"] and card()["last_download"] == when.isoformat()
