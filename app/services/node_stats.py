@@ -1,11 +1,8 @@
-"""Трафик серверов за сутки: всего, по пользователям и по протоколам.
+"""Трафик за сегодня по центральноевропейскому времени (CET/CEST)."""
 
-Считается по часовым корзинам, поэтому «за 24 ч» — это последние 24–25 часов:
-текущий неполный час входит целиком.
-"""
-
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from typing import Dict, List, Tuple
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,22 +10,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.inbound import Inbound
 from app.models.usage import NodeUsage, NodeUserInboundUsage, NodeUserUsage
 
-WINDOW = timedelta(hours=24)
+TRAFFIC_ZONE = ZoneInfo("Europe/Berlin")
 
 
-def _since() -> datetime:
-    return (datetime.utcnow() - WINDOW).replace(minute=0, second=0, microsecond=0)
+def local_hour(utc: datetime) -> datetime:
+    """Час из БД (UTC без tzinfo) в часовом поясе отчёта."""
+    return utc.replace(tzinfo=timezone.utc).astimezone(TRAFFIC_ZONE)
 
 
-async def day_stats(session: AsyncSession) -> Dict[str, Dict]:
-    since = _since()
+def day_start(utc: datetime) -> datetime:
+    """Местная полночь в формате БД. Её смещение может отличаться от текущего."""
+    midnight = local_hour(utc).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    return midnight.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+async def day_stats(session: AsyncSession, now: datetime) -> Dict[str, Dict]:
+    since = day_start(now)
 
     node_total = {
         node_id: int(total or 0)
         for node_id, total in (
             await session.execute(
                 select(NodeUsage.node_id, func.sum(NodeUsage.uplink + NodeUsage.downlink))
-                .where(NodeUsage.created_at >= since)
+                .where(NodeUsage.created_at.between(since, now))
                 .group_by(NodeUsage.node_id)
             )
         ).all()
@@ -39,7 +43,7 @@ async def day_stats(session: AsyncSession) -> Dict[str, Dict]:
         for node_id, user_id, total in (
             await session.execute(
                 select(NodeUserUsage.node_id, NodeUserUsage.user_id, func.sum(NodeUserUsage.used_traffic))
-                .where(NodeUserUsage.created_at >= since)
+                .where(NodeUserUsage.created_at.between(since, now))
                 .group_by(NodeUserUsage.node_id, NodeUserUsage.user_id)
             )
         ).all()
@@ -59,7 +63,7 @@ async def day_stats(session: AsyncSession) -> Dict[str, Dict]:
                 NodeUserInboundUsage.inbound_id,
                 func.sum(NodeUserInboundUsage.used_traffic),
             )
-            .where(NodeUserInboundUsage.created_at >= since)
+            .where(NodeUserInboundUsage.created_at.between(since, now))
             .group_by(
                 NodeUserInboundUsage.node_id,
                 NodeUserInboundUsage.user_id,

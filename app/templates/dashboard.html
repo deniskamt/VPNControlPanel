@@ -55,9 +55,9 @@
     <div class="hint">лимит исчерпан: {{ stats.limited_users }}</div>
   </div>
   <div class="card">
-    <div class="label">Трафик за сутки</div>
-    <div class="value">{{ stats.traffic_24h | bytes }}</div>
-    <div class="hint">всего: {{ stats.total_traffic | bytes }}</div>
+    <div class="label">Трафик сегодня</div>
+    <div class="value">{{ stats.traffic_today | bytes }}</div>
+    <div class="hint">с 00:00 CET/CEST · всего {{ stats.total_traffic | bytes }}</div>
   </div>
 </div>
 
@@ -93,19 +93,18 @@
 </div>
 
 <div class="panel">
-  <header>Трафик по часам (24 ч)</header>
+  <header>Сегодня по часам · CET/CEST</header>
   <div class="body">
     {% if not series | selectattr('value') | list %}
       {# Пустая рамка высотой в треть экрана ничего не сообщает. Лучше
          сказать словами, почему она пустая. #}
       <div class="empty">
-        Пока пусто — трафик появится здесь, когда через серверы пойдут
-        подключения.
+        С начала дня трафика пока нет.
       </div>
     {% else %}
     <div class="chart">
       {% for point in series %}
-        <div class="col" title="{{ point.hour }} — {{ point.value | bytes }}">
+        <div class="col" title="{{ point.hour }} {{ point.zone }} — {{ point.value | bytes }}">
           <i style="height: {{ (point.value / peak * 100) | round(1) }}%"></i>
         </div>
       {% endfor %}

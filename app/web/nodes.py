@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from datetime import datetime
 from typing import Dict, List, Optional
 from urllib.parse import urlencode
 
@@ -78,8 +79,9 @@ async def list_nodes(
         (await session.execute(select(Inbound).order_by(Inbound.id))).scalars().all()
     )
     agent_version = bundled_version()
-    node_users = await presence.users_by_node(session)
-    day = await node_stats.day_stats(session)
+    now = datetime.utcnow()
+    node_users = await presence.users_by_node(session, node_stats.day_start(now))
+    day = await node_stats.day_stats(session, now)
     granted = await _granted_users(session)
     return templates.TemplateResponse(
         request,

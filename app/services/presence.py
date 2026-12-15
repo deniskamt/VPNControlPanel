@@ -56,13 +56,7 @@ def last_seen(moment: Optional[datetime]) -> str:
     return moment.strftime("%d.%m.%Y")
 
 
-# Сколько времени назад ещё показывать человека в списке сервера: «сейчас»
-# мало что говорит, если он отключился минуту назад, а сутки — разумный
-# горизонт для вопроса «кто вообще сидит на этом сервере».
-RECENT_WINDOW = timedelta(hours=24)
-
-
-async def users_by_node(session) -> dict:
+async def users_by_node(session, day_start: datetime) -> dict:
     """Кто на каком сервере: {номер сервера: [строка, …]}, сначала те, кто в сети.
 
     Строка — {"user", "online_at", "online", "used_traffic"}. Считается по
@@ -75,7 +69,8 @@ async def users_by_node(session) -> dict:
     from app.models.access import UserNodeAccess
     from app.models.user import User
 
-    since = datetime.utcnow() - RECENT_WINDOW
+    # Сразу после полуночи сохраняем в списке ещё активные подключения.
+    since = min(day_start, online_since())
     result = await session.execute(
         select(UserNodeAccess, User)
         .join(User, User.id == UserNodeAccess.user_id)

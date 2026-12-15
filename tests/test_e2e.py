@@ -1424,7 +1424,8 @@ def test_nodes_page_shows_day_traffic_and_protocols(client, auth, inbound):
     asyncio.run(traffic())
 
     page = client.get("/nodes").text
-    assert "за 24 ч" in page
+    assert "с 00:00 CET/CEST" in page
+    assert "Протоколы сегодня" in page
     row = page.split('id="users-1"', 1)[1].split('id="more-1"', 1)[0]
     assert "user_proto" in row
     # Протокол — по подключению, через которое шёл трафик.
@@ -1725,3 +1726,50 @@ def test_unconnected_server_can_become_bridge(client, inbound):
     assert "домен не проверен" in client.get("/logs").text
     assert "Подобрать маскировку моста" in client.get("/nodes").text
     client.post(f"/nodes/{node_id}/unbridge", follow_redirects=False)
+
+
+def test_traffic_day_boundary(inbound):
+    """Два соседних часа по разные стороны полуночи. Данные не удаляются."""
+    import asyncio
+    from datetime import datetime, timedelta
+
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from app.core.config import settings
+    from app.models.usage import NodeUsage, NodeUserInboundUsage, NodeUserUsage
+    from app.models.user import User
+    from app.services import node_stats
+    from app.web.dashboard import _traffic_series
+
+    async def check():
+        engine = create_async_engine(settings.DATABASE_URL)
+        try:
+            async with AsyncSession(engine) as session:
+                user = User(username="traffic_boundary")
+                session.add(user)
+                await session.flush()
+                user_id = user.id
+                midnight = datetime(2024, 10, 26, 22)  # 00:00 CEST
+                for offset, size in [(-1, 1000), (0, 10), (2, 20), (3, 30)]:
+                    bucket = dict(node_id=1, created_at=midnight + timedelta(hours=offset))
+                    session.add(NodeUsage(**bucket, uplink=1, downlink=size - 1))
+                    session.add(NodeUserUsage(**bucket, user_id=user_id, used_traffic=size))
+                    session.add(NodeUserInboundUsage(
+                        **bucket, user_id=user_id, inbound_id=1, used_traffic=size,
+                    ))
+                await session.flush()
+                for offset, expected in [(-1, 1000), (0, 10), (3, 60), (25, 0)]:
+                    now = midnight + timedelta(hours=offset)
+                    day = await node_stats.day_stats(session, now)
+                    assert day["node_total"].get(1, 0) == expected
+                    assert day["user_day"].get((1, user_id), 0) == expected
+                    assert sum(b for _, b in day["node_protocols"].get(1, [])) == expected
+                    assert sum(b for _, b in day["user_protocols"].get((1, user_id), [])) == expected
+                    series = await _traffic_series(session, now)
+                    assert sum(p["value"] for p in series) == expected
+                    if offset == 3:
+                        assert [p["value"] for p in series if p["hour"] == "02:00"] == [20, 30]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())

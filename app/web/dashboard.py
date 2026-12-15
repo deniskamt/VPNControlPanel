@@ -17,7 +17,7 @@ from app.models.inbound import Inbound
 from app.models.node import Node
 from app.models.usage import NodeUsage, SystemUsage
 from app.models.user import User
-from app.services import attention
+from app.services import attention, node_stats
 from app.web.templates import templates
 
 router = APIRouter()
@@ -35,14 +35,6 @@ async def _collect_stats(session: AsyncSession) -> Dict[str, Any]:
     total_users = await session.scalar(select(func.count()).select_from(User)) or 0
     usage = await session.get(SystemUsage, 1)
 
-    day_ago = datetime.utcnow() - timedelta(hours=24)
-    traffic_24h = (
-        await session.scalar(
-            select(func.coalesce(func.sum(NodeUsage.uplink + NodeUsage.downlink), 0))
-            .where(NodeUsage.created_at >= day_ago)
-        )
-        or 0
-    )
     online_users = (
         await session.scalar(
             select(func.count())
@@ -60,30 +52,34 @@ async def _collect_stats(session: AsyncSession) -> Dict[str, Any]:
         "disabled_users": await count_users(UserStatus.disabled),
         "online_users": online_users,
         "total_traffic": (usage.uplink + usage.downlink) if usage else 0,
-        "traffic_24h": traffic_24h,
     }
 
 
-async def _traffic_series(session: AsyncSession, hours: int = 24) -> List[Dict[str, Any]]:
-    """Почасовой трафик за последние сутки — для графика на дашборде."""
-    since = (datetime.utcnow() - timedelta(hours=hours)).replace(
-        minute=0, second=0, microsecond=0
-    )
+async def _traffic_series(session: AsyncSession, now: datetime) -> List[Dict[str, Any]]:
+    """Сегодня от местной полуночи до текущего часа включительно."""
+    since = node_stats.day_start(now)
     result = await session.execute(
         select(
             NodeUsage.created_at,
             func.sum(NodeUsage.uplink + NodeUsage.downlink),
         )
-        .where(NodeUsage.created_at >= since)
+        .where(NodeUsage.created_at.between(since, now))
         .group_by(NodeUsage.created_at)
         .order_by(NodeUsage.created_at)
     )
     buckets = {row[0]: int(row[1] or 0) for row in result.all()}
 
     series: List[Dict[str, Any]] = []
-    for offset in range(hours + 1):
-        moment = since + timedelta(hours=offset)
-        series.append({"hour": moment.strftime("%H:00"), "value": buckets.get(moment, 0)})
+    # Идём по UTC, чтобы пропустить отсутствующий час весной и учесть оба 02:00 осенью.
+    moment = since
+    while moment <= now:
+        hour = node_stats.local_hour(moment)
+        series.append({
+            "hour": hour.strftime("%H:00"),
+            "zone": hour.tzname(),
+            "value": buckets.get(moment, 0),
+        })
+        moment += timedelta(hours=1)
     return series
 
 
@@ -150,7 +146,8 @@ async def dashboard(
 ):
     setup = await _setup_progress(session)
     stats = await _collect_stats(session)
-    series = await _traffic_series(session)
+    series = await _traffic_series(session, datetime.utcnow())
+    stats["traffic_today"] = sum(point["value"] for point in series)
     peak = max((point["value"] for point in series), default=0) or 1
 
     nodes = list(

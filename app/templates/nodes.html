@@ -161,7 +161,7 @@
           </div>
         </td>
         <td class="nowrap">
-          <span title="За последние 24 часа">{{ day.node_total.get(node.id, 0) | bytes }} <span class="muted">за 24 ч</span></span>
+          <span title="С 00:00 по центральноевропейскому времени (CET/CEST)">{{ day.node_total.get(node.id, 0) | bytes }} <span class="muted">сегодня</span></span>
           <div class="muted sub-line">всего {{ (node.uplink + node.downlink) | bytes }} · подключений: {{ node.inbounds | length }}</div>
         </td>
         <td class="nowrap">
@@ -170,9 +170,9 @@
           {% set seen = node_users.get(node.id, []) %}
           {% if seen %}
             <button class="small" data-toggle="#users-{{ node.id }}"
-                    title="Кто был на сервере за сутки">
+                    title="Кто был на сервере сегодня">
               {% if online_counts[node.id] %}<span class="dot online"></span>{{ online_counts[node.id] }} в сети
-              {% else %}{{ seen | length }} за сутки{% endif %}
+              {% else %}{{ seen | length }} сегодня{% endif %}
             </button>
           {% else %}<span class="muted">никого</span>{% endif %}
         </td>
@@ -198,20 +198,20 @@
       <tr class="row-detail" id="users-{{ node.id }}" hidden>
         <td colspan="6">
           <div class="muted" style="margin-bottom:8px">
-            Кто был на {{ node.name }} за последние сутки — по трафику через этот сервер.
+            На {{ node.name }} показаны пользователи в сети и те, у кого был трафик с 00:00 CET/CEST.
             Один человек может быть сразу на нескольких серверах: телефон на одном, ноутбук на другом.
           </div>
           {% set protocols = day.node_protocols.get(node.id, []) %}
           {% if protocols %}
             <div style="margin-bottom:8px">
-              <b>По протоколам за 24 ч:</b>
+              <b>Протоколы сегодня</b>
               {% for inbound, used in protocols %}
                 <span class="proto-chip" title="{{ inbound.protocol.value }} · {{ inbound.network.value }} / {{ inbound.security.value }}">{{ inbound.tag }} · {{ used | bytes }}</span>
               {% endfor %}
             </div>
           {% endif %}
           <table class="inner-users">
-            <thead><tr><th>Пользователь</th><th>Когда</th><th>Протокол</th><th>За 24 ч</th><th>Всего на сервере</th></tr></thead>
+            <thead><tr><th>Пользователь</th><th>Когда</th><th>Протокол</th><th>Сегодня</th><th>Всего на сервере</th></tr></thead>
             <tbody>
             {% for row in node_users[node.id] %}
               {% set used_protocols = day.user_protocols.get((node.id, row.user.id), []) %}
